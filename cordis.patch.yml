@@ -1,0 +1,9 @@
+# media-downloader bundle.
+#
+# `insert` (not a top-level id override) is what adds a NEW row: a top-level
+# entry only overrides an existing row with the same id, which is how hand-written
+# patches get silently ignored.
+- insert:
+    - id: media-downloader
+      name: dsh-plugin-media-downloader
+      config: {}

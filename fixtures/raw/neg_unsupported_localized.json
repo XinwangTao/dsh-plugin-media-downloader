@@ -1,0 +1,36 @@
+{
+  "kind": "raw_snapshot",
+  "snapshot_version": "raw-snapshot/v1",
+  "case_id": "neg_unsupported_localized",
+  "case_kind": "negative",
+  "platform": "x",
+  "expect_error": null,
+  "expect_outcome": "skipped",
+  "request": {
+    "url": "https://x.com/0xKapri/status/2128999229636891005",
+    "transport": "POST https://tikvideo.app/api/ajaxSearch",
+    "headers_required": [
+      "User-Agent",
+      "X-Requested-With: XMLHttpRequest",
+      "Referer",
+      "Origin",
+      "Content-Type"
+    ]
+  },
+  "captured_at": "2026-12-09T08:10:00Z",
+  "rate_limit_ms": 1100,
+  "synthetic": true,
+  "provenance": {
+    "why": "钉住 §3.4.1 的结构性判据：statusCode==326 且 p 非空 ⇒ skipped，msg 不参与判定。",
+    "not_real": "上游真实报文是英文（msg 含 'belongs to Twitter (X) ... use xdown.app'）。此处只把 msg 换成中文，其余字段与实测一致；不是新采集。",
+    "shape_from": "实测 326 响应结构，见 fixtures/raw/neg_api_unreachable.json 同批采集的 tikvideo 报文。"
+  },
+  "note": "若判据依赖 msg 里的英文散文，本条会被误判成 INVALID_URL（终止性），从而断掉 P2 路径。",
+  "http_status": 200,
+  "upstream_json": {
+    "status": "ok",
+    "statusCode": 326,
+    "p": "twitter",
+    "msg": "该链接属于 Twitter（X），请使用 xdown.app 下载此内容。"
+  }
+}

@@ -1,0 +1,640 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://shortvideo-downloader.local/contracts/resolve-result.schema.json",
+  "title": "ResolveResult v1",
+  "description": "The single cross-implementation artifact of the resolve step: link -> signed, short-lived media URLs + metadata. Produced by every provider in the chain (P1 site API / P2 yt-dlp / P3 native scrape) and consumed by both the DSH plugin (Node) and the Android app (Kotlin). Implementations MUST NOT add fields that contradict these semantics; extra fields are permitted so providers can carry provider-specific audit data.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "ok",
+    "source_url",
+    "platform",
+    "id",
+    "title",
+    "author",
+    "duration_s",
+    "cover",
+    "assets",
+    "provider",
+    "provider_chain",
+    "resolved_at",
+    "expires_at",
+    "ttl_s",
+    "warnings"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "resolve-result/v1"
+    },
+    "ok": {
+      "const": true
+    },
+    "source_url": {
+      "type": "string",
+      "description": "The link that was actually resolved. When the user pasted a share blob (CONTRACT.md §11), this is the URL extracted from it, and the untouched paste is preserved in input_raw. For a bare link this is byte-identical to the user input.",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "platform": {
+      "description": "Normalised platform id. 'unknown' is a legal terminal value, not an error.",
+      "enum": [
+        "x",
+        "douyin",
+        "tiktok",
+        "unknown"
+      ]
+    },
+    "id": {
+      "description": "Platform-native content id, derived from source_url when the URL carries it and otherwise from the provider's filename claim (Douyin short links v.douyin.com/<code> carry no aweme id). null when genuinely unavailable - never a synthetic hash.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "title": {
+      "description": "Upstream caption, HTML-entity decoded and whitespace-normalised. Providers truncate; truncation is not an error. null when absent.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 4096
+    },
+    "author": {
+      "description": "Account handle/name when the provider exposes it. Both P1 providers currently expose none, so null is the normal value here.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 512
+    },
+    "duration_s": {
+      "description": "Declared duration in seconds, from the page's M:SS text. Declared, not probed; the probed duration lives in assets[].measures.duration_s.",
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 360000
+    },
+    "cover": {
+      "description": "Poster image URL, entity decoded. Usually signed as well; treat as short-lived.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 4096
+    },
+    "assets": {
+      "description": "Distinct downloadable renditions, deduplicated by origin URL (see CONTRACT.md par. assets). Order is extraction order and carries NO meaning - never assume assets[0] is best.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/Asset"
+      }
+    },
+    "provider": {
+      "description": "Id of the provider that produced this result.",
+      "enum": [
+        "xdown.api/ajaxSearch",
+        "tikvideo.api/ajaxSearch",
+        "yt-dlp",
+        "native.douyin",
+        "native.tiktok"
+      ]
+    },
+    "provider_chain": {
+      "description": "Every provider attempted, in order, including the ones that failed. This is the audit trail for the fallback semantics in CONTRACT.md and the replay source for offline tests.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "$ref": "#/$defs/ProviderAttempt"
+      }
+    },
+    "resolved_at": {
+      "description": "When this result was produced. The only volatile timestamp in the document; offline replay ignores it.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires_at": {
+      "description": "Earliest asset expiry. After this instant the whole result is dead: re-resolve, never retry these URLs. null only when no asset carries an expiry claim.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time"
+    },
+    "ttl_s": {
+      "description": "exp - iat of the gateway tokens, i.e. how long a signed URL is valid. Measured constant: 3600 s on both P1 providers (5/5 douyin renders + 5/5 X renders). Deterministic from the snapshot, unlike expires_at - resolved_at.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 86400
+    },
+    "assets_stats": {
+      "description": "Parser audit counters (anchors seen vs assets emitted, dedupe count, entity-decoded hrefs). Optional, but both implementations should emit it: it is the cheapest way to detect a provider silently changing its HTML.",
+      "type": "object",
+      "additionalProperties": true
+    },
+    "warnings": {
+      "description": "Non-fatal contract signals. A consumer may ignore them; a test suite may assert on them.",
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/Warning"
+      }
+    },
+    "input_raw": {
+      "description": "The user's raw paste, untouched (no trim, no entity decoding), present only when it differs from source_url — i.e. when a share blob was normalised per CONTRACT.md §11. Kept so a failure report can show exactly what the user pasted.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 8192
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "Asset": {
+      "type": "object",
+      "required": [
+        "quality",
+        "quality_source",
+        "label",
+        "labels",
+        "ext",
+        "bytes",
+        "url",
+        "source_url",
+        "gateway_url",
+        "via",
+        "filename",
+        "suggested_filename",
+        "headers",
+        "is_hd_hint",
+        "label_quality_hint",
+        "expires_at",
+        "ttl_s",
+        "measures",
+        "verified"
+      ],
+      "properties": {
+        "quality": {
+          "description": "Vertical quality class as the SHORT side of the frame: 720x1280 -> 720, 576x1024 -> 576, 2160x3050 -> 2160. null when no evidence exists. NEVER derived from the label text.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 8640
+        },
+        "quality_source": {
+          "description": "Where this asset's quality number came from. Strict precedence, highest available wins: measured (container probe on bytes we actually hold) > derived-url (WxH segment in the origin URL path) > provider-metadata (frame geometry the provider declared: P2 format metadata / P3 embedded JSON) > unknown (no evidence, quality must be null). not_applicable is reserved for non-video assets. provider-metadata MUST be accompanied by a QUALITY_FROM_PROVIDER_METADATA warning, because it is a claim, not an observation. See CONTRACT.md §4.1.",
+          "enum": [
+            "measured",
+            "derived-url",
+            "provider-metadata",
+            "unknown",
+            "not_applicable"
+          ]
+        },
+        "label": {
+          "description": "Primary display label, exactly as the site rendered it after entity decoding and whitespace collapsing. Display only.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "labels": {
+          "description": "Every label that pointed at this same origin URL, in encounter order. Non-empty; [0] duplicates label.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
+        "ext": {
+          "description": "Container/extension. mp4, mp3 and jpg are the observed values; the rest are declared so tiktok/webm providers need no schema bump.",
+          "enum": [
+            "mp4",
+            "mp3",
+            "jpg",
+            "webm",
+            "m4a",
+            "png",
+            "webp"
+          ]
+        },
+        "bytes": {
+          "description": "Exact byte length when the asset has been fetched at least once. null before download - never estimated.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1000000000
+        },
+        "url": {
+          "description": "The URL to GET for the bytes: the gateway URL when the provider wrapped the origin in a signed gateway, otherwise the origin URL. Short-lived.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "source_url": {
+          "description": "Origin media URL recovered from the token claim (or the raw href for direct links). Identity for dedupe and for measurement lookups.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "gateway_url": {
+          "description": "Signed gateway URL when via=gateway, else null.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 8192
+        },
+        "via": {
+          "description": "gateway = provider-signed indirection (dl.snapcdn.app/get?token=...); direct = CDN URL straight from the page.",
+          "enum": [
+            "gateway",
+            "direct"
+          ]
+        },
+        "filename": {
+          "description": "Filename claimed by the upstream token, unmodified. Kept for traceability: it is NOT safe to write to disk.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "suggested_filename": {
+          "description": "Sanitised, portable filename the downloader may use. Whitelist-sanitised (see CONTRACT.md par. filenames): no path separators, no Windows-reserved device names, no control characters, no emoji, no leading/trailing dot or space, <= 200 chars.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "allOf": [
+            {
+              "pattern": "^[^\\\\/:*?\"<>|]+$"
+            },
+            {
+              "pattern": "^(?!(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][1-9]|[Ll][Pp][Tt][1-9])(?:\\.|$))"
+            },
+            {
+              "pattern": "^.*[^ .]$"
+            }
+          ]
+        },
+        "headers": {
+          "description": "Headers required to GET url. User-Agent is mandatory on every asset: both gateways reject a missing/blank UA. Both P1 gateways served media with UA only - no Referer, no Cookie - which is why no credentials are ever stored in a result.",
+          "type": "object",
+          "required": [
+            "User-Agent"
+          ],
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 1024
+          },
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "is_hd_hint": {
+          "description": "True when the label contains HD/FHD/1080p/4K/etc. Advisory only: the observed 'Download MP4 HD' is 576x1024 while 'Download MP4 [1]' is 720x1280, so this flag MUST NOT drive ordering or default selection.",
+          "type": "boolean"
+        },
+        "label_quality_hint": {
+          "description": "Integer parsed out of the label, e.g. '(3050p)' -> 3050, when present. Retained purely to document the label/measurement divergence: upstream labels use the LONG side (3050 for 2160x3050), the contract uses the short side (2160).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 8640
+        },
+        "expires_at": {
+          "description": "Per-asset expiry from the token's exp claim. null for direct CDN links (no claim) and for non-expiring origins.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "ttl_s": {
+          "description": "exp - iat for this asset's own token, when it had one. Always 3600 in every observed response.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 86400
+        },
+        "measures": {
+          "description": "Container probe result when the asset has been fetched. null before download.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Measures"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "verified": {
+          "description": "Download verification evidence. null before download.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Verified"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "Measures": {
+      "type": "object",
+      "required": [
+        "width",
+        "height",
+        "quality",
+        "container",
+        "duration_s"
+      ],
+      "properties": {
+        "width": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 16384
+        },
+        "height": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 16384
+        },
+        "quality": {
+          "description": "min(width, height); null for audio-only.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 8640
+        },
+        "video_codec": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 32
+        },
+        "audio_codec": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 32
+        },
+        "container": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "duration_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "bit_rate": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "has_audio": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": true
+    },
+    "Verified": {
+      "type": "object",
+      "required": [
+        "at",
+        "http_status",
+        "bytes",
+        "sha256",
+        "magic"
+      ],
+      "properties": {
+        "at": {
+          "description": "Volatile: probe timestamp. Ignored by offline replay comparison.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "http_status": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 100,
+          "maximum": 599
+        },
+        "content_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256
+        },
+        "declared_length": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "magic": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "ext": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "at": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "playable": {
+          "type": "boolean"
+        },
+        "measures": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Measures"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ffprobe_error": {
+          "type": "string",
+          "maxLength": 512
+        }
+      },
+      "additionalProperties": true
+    },
+    "ProviderAttempt": {
+      "type": "object",
+      "required": [
+        "provider",
+        "outcome"
+      ],
+      "properties": {
+        "provider": {
+          "enum": [
+            "xdown.api/ajaxSearch",
+            "tikvideo.api/ajaxSearch",
+            "yt-dlp",
+            "native.douyin",
+            "native.tiktok"
+          ]
+        },
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 253
+        },
+        "endpoint": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256
+        },
+        "outcome": {
+          "description": "skipped = not attempted (unreachable or not applicable); unreachable = transport failure; error = provider answered with a contract error; ok = this provider produced the result.",
+          "enum": [
+            "ok",
+            "error",
+            "unreachable",
+            "skipped"
+          ]
+        },
+        "error_code": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "INVALID_URL",
+            "NOT_FOUND",
+            "PRIVATE",
+            "NETWORK_UNREACHABLE",
+            "RATE_LIMITED",
+            "EXTRACTION_FAILED",
+            "URL_EXPIRED",
+            null
+          ]
+        },
+        "elapsed_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "snapshot_ref": {
+          "description": "Workspace-relative path of the verbatim upstream bytes this attempt parsed. Present on the successful attempt so the result is reproducible offline without touching the network.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        }
+      },
+      "additionalProperties": true
+    },
+    "Warning": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^[A-Z][A-Z0-9_]{2,48}$"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "asset_label": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

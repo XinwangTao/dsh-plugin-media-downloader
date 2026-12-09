@@ -1,0 +1,33 @@
+{
+  // Type checking for a JavaScript plugin, with no build step.
+  //
+  // DSH loads `index.js` directly, so the shipped artifact must stay JS. These
+  // flags give it the guarantees a TypeScript source would have had:
+  // `checkJs` type-checks the JSDoc annotations in src/*.mjs, `strict` turns on
+  // the whole family (noImplicitAny, strictNullChecks, ...),
+  // `noUncheckedIndexedAccess` makes `arr[i]` `T | undefined` (which is what
+  // actually happens), and `exactOptionalPropertyTypes` stops a missing key from
+  // masquerading as `key: undefined` — the difference that made `fetch()` reject
+  // a RequestInit that "looked" identical.
+  //
+  // `pnpm build` runs exactly this check: there is nothing to emit, and a build
+  // that only copies files would hide more than it proves.
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2023"],
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "forceConsistentCasingInFileNames": true,
+    "types": ["node"],
+    "skipLibCheck": true
+  },
+  "include": ["index.js", "src/**/*.mjs", "bin/**/*.mjs"]
+}

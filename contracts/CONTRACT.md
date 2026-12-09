@@ -1,0 +1,948 @@
+# 解析契约 v1（ResolveResult）
+
+> 本文件是 Node（DSH 插件）与 Kotlin（安卓 App）两套实现的**唯一共同依据**。
+> 两边不共享代码，只共享：这份契约 + `fixtures/` 语料 + 一套一致性检查。
+> 任何一方改变行为，必须先改本文件与语料，再改实现。
+
+- 契约版本：`resolve-result/v1`（`schema_version` 字段）
+- 机器可读定义：[`resolve-result.schema.json`](resolve-result.schema.json)、[`resolve-error.schema.json`](resolve-error.schema.json)
+- 语料：`../fixtures/`（正向 2 条 + 负向 5 条 + 7 份上游原始字节快照 + 1 份 ffprobe 实测证据）
+- 参考实现：`../tools/probe/`（Node，无第三方依赖）
+
+---
+
+## 0. 一句话
+
+解析 = 把「用户给的链接」变成「一组带签名的、有寿命的媒体 URL + 元数据」。
+**解析不下载；下载不重解析。** 两者之间只传 `ResolveResult`。
+
+---
+
+## 1. 五段式流水线与契约边界
+
+```
+输入链接
+  │
+  ├─ ① resolve  链接 → ResolveResult（本契约）        ← contracts/ 与 tools/probe/
+  ├─ ② transfer HTTP GET + UA/Referer/Range            ← 下载引擎（另一 owner）
+  ├─ ③ land     魔数校验 / 命名 / .part 原子改名        ← 下载引擎
+  └─ ④ present  DSH 插件 UI ｜ 安卓 App UI             ← 两个壳
+```
+
+契约只管 ①，但**必须**为 ②③ 提供三样东西：可用的 `url`、`headers`、`expires_at`。
+①与②之间**不缓存 URL**（见 §5.3）。
+
+---
+
+## 2. 两个产物
+
+`resolve()` 只会返回二者之一，**永不抛出未分类异常**：
+
+| 产物 | 判别 | Schema |
+|---|---|---|
+| `ResolveResult` | `ok: true` | [resolve-result.schema.json](resolve-result.schema.json) |
+| `ResolveError` | `ok: false` | [resolve-error.schema.json](resolve-error.schema.json) |
+
+### 2.1 ResolveResult 字段
+
+| 字段 | 类型 | 必有 | 语义与约束 |
+|---|---|---|---|
+| `schema_version` | `"resolve-result/v1"` | ✓ | 常量 |
+| `ok` | `true` | ✓ | 常量 |
+| `source_url` | string | ✓ | **实际被解析的链接**，即 §11 从 `raw` 提取出的 `extracted_url`。用户粘的是裸链接时它与原文逐字节相同；粘的是分享原文时它是提取结果，原文由 `input_raw` 承载（见下） |
+| `input_raw` | string \| null | – | **用户原样输入**，不 trim、不解码、不改写。仅当它与 `source_url` 不同（即发生了 §11 归一化）时出现；相同则省略以免重复 |
+| `platform` | `x\|douyin\|tiktok\|unknown` | ✓ | 由 `source_url` 主机名推导；`unknown` 是合法终值不是错误 |
+| `id` | string \| null | ✓ | 平台原生内容 id。URL 里有就取 URL；抖音短链 `v.douyin.com/<code>` **没有** id，取 provider 给出的 `filename` 里的 `_<awemeId>`。禁止用哈希伪造 |
+| `title` | string \| null | ✓ | 上游文案，已 entity 解码、空白折叠。上游本身会截断，截断不算错 |
+| `author` | string \| null | ✓ | 两个 P1 站点都**不暴露**作者，正常值就是 `null` |
+| `duration_s` | number \| null | ✓ | 页面声明的时长（`<p>0:30</p>`）。**声明值**，不是探测值；探测值在 `assets[].measures.duration_s` |
+| `cover` | string \| null | ✓ | 封面 URL，已 entity 解码。通常也带签名 |
+| `assets` | Asset[] | ✓ | ≥1，按来源 URL 去重，**顺序无意义** |
+| `provider` | enum | ✓ | 实际产出结果的 provider id |
+| `provider_chain` | Attempt[] | ✓ | **所有**尝试过的 provider（含失败与跳过），成败审计与离线复放的入口 |
+| `resolved_at` | date-time | ✓ | 产出时刻。文档里唯一的易变时间戳 |
+| `expires_at` | date-time \| null | ✓ | 全部 asset 中**最早**的过期时刻。过了它整份结果作废 |
+| `ttl_s` | integer \| null | ✓ | 签名 URL 的寿命（token `exp - iat`）。实测恒为 `3600` |
+| `assets_stats` | object | – | 解析审计计数（锚点总数 / 媒体锚点数 / 去重数 / 被解码的 href 数） |
+| `warnings` | Warning[] | ✓ | 非致命信号，可忽略但可断言 |
+
+### 2.2 Asset 字段
+
+| 字段 | 类型 | 必有 | 语义与约束 |
+|---|---|---|---|
+| `quality` | int \| null | ✓ | **短边**分辨率：`720x1280→720`、`2160x3050→2160`。无证据则 `null`。**绝不由标签文本推导** |
+| `quality_source` | `measured\|derived-url\|provider-metadata\|unknown\|not_applicable` | ✓ | `quality` 的证据来源，二者必须自洽（见 §4.1 不变式）。严格优先级：`measured` > `derived-url` > `provider-metadata` > `unknown` |
+| `label` | string | ✓ | 站点原文标签（entity 解码后）。**仅供展示** |
+| `labels` | string[] | ✓ | 指向同一来源 URL 的所有标签，`[0] === label` |
+| `ext` | `mp4\|mp3\|jpg\|webm\|m4a\|png\|webp` | ✓ | 容器/扩展名 |
+| `bytes` | int \| null | ✓ | 精确字节数。**下载过才有值，绝不估算** |
+| `url` | string | ✓ | 真正要 GET 的 URL：有网关就用网关 URL，否则用源 URL |
+| `source_url` | string | ✓ | 源媒体 URL（JWT claim 里的 `url`，或直链 href）。**去重与实测匹配的身份键** |
+| `gateway_url` | string \| null | ✓ | `via=gateway` 时非 null |
+| `via` | `gateway\|direct` | ✓ | 网关间接 or CDN 直链 |
+| `filename` | string \| null | ✓ | 上游声称的文件名，**原样保留、不可直接落盘** |
+| `suggested_filename` | string | ✓ | 白名单净化后的可落盘名（§5.2） |
+| `headers` | object | ✓ | GET `url` 所需头，`User-Agent` 必有 |
+| `is_hd_hint` | bool | ✓ | 标签里出现 HD/FHD/4K/1080p/高清… **仅提示，禁止据此排序或默认选中** |
+| `label_quality_hint` | int \| null | ✓ | 从标签里抠出的数字（`(3050p)→3050`），纯粹用来记录「标签与实测的背离」 |
+| `expires_at` | date-time \| null | ✓ | 该 asset 自己的 `exp`；直链无 claim 时为 null |
+| `ttl_s` | int \| null | ✓ | 该 asset token 的 `exp - iat` |
+| `measures` | object \| null | ✓ | 容器探测结果（width/height/quality/codec/container/duration_s/bit_rate/has_audio）。**下载过才有** |
+| `verified` | object \| null | ✓ | 下载验证证据（http_status/bytes/sha256/magic/playable）。**下载过才有** |
+
+### 2.3 ResolveError 字段
+
+| 字段 | 类型 | 语义 |
+|---|---|---|
+| `schema_version` / `ok` | `"resolve-error/v1"` / `false` | 常量 |
+| `source_url` | string | 原样输入 |
+| `failure_stage` | `resolve\|download\|verify\|write\|present` | 失败发生在哪一段；解析层恒为 `resolve` |
+| `error.code` | enum | 见 §3 |
+| `error.message` | string | 人类可读，尽量透传上游原文 |
+| `error.retryable` | bool | 见 §3.3，**必须**由 code 推导，不允许自由填 |
+| `error.hint` | string \| null | 粗粒度 code 装不下的细节，如 `private_or_deleted` |
+| `error.details` | object \| null | 结构化补充（如上游状态码、复放来源） |
+| `attempts` | Attempt[] | ≥1，最后一次的 `error_code` 必须等于 `error.code` |
+| `failed_at` | date-time | 失败时刻 |
+
+`Attempt` = `{provider, host, endpoint, outcome: ok|error|unreachable|skipped, error_code, elapsed_ms, snapshot_ref, note}`。
+`snapshot_ref` 指向产生该尝试的**上游原始字节**（工作区相对路径），是离线复放的依据。
+
+关于 `snapshot_ref` 的两级要求，必须分清（否则会按一个不存在的约束去实现）：
+
+| 层面 | 要求 | 理由 |
+|---|---|---|
+| **Schema** | `ProviderAttempt` 的**可选**字段，类型 `string \| null`；`required` 只有 `["provider","outcome"]` | 线上运行时快照写盘可能失败或被 `--no-snapshot` 关闭，此时 `null` 是合法结果 |
+| **正向语料（fixtures/positive/）** | ok 尝试**必须**带非空 `snapshot_ref` | 没有它 parity 就无法重新推导，这条语料随即失去回归价值 |
+
+判定一律用**真值**而非存在性：字段缺省与显式 `null` 等价，二者都表示"没有快照"。
+合成语料（`synthetic: true`）豁免第二条，但反过来被禁止声称任何快照。
+
+---
+
+## 3. 错误码
+
+### 3.1 枚举与含义
+
+| code | 含义 | 典型来源 |
+|---|---|---|
+| `INVALID_URL` | 链接本身不合法/不受支持 | 上游 `statusCode: 326`；本地预检非 http(s) |
+| `NOT_FOUND` | 内容不存在 | 上游 `statusCode: 404` |
+| `PRIVATE` | 上游明确拒绝访问，且**换一次解析也不会好** | 解析阶段 `statusCode: 403`；登录墙；内容确属受限 |
+| `NETWORK_UNREACHABLE` | 某一跳传输失败 | DNS `ENOTFOUND`、TLS reset、超时 |
+| `RATE_LIMITED` | 被限流 | HTTP 429 / `statusCode: 429` |
+| `EXTRACTION_FAILED` | 上游有响应但页面形状不认识 | 无媒体锚点、响应非 JSON、JWT 解不开 |
+| `URL_EXPIRED` | 签名 URL 已失效或已被拒，**重新解析是唯一正确动作** | 解析阶段：`assertFresh()` 预检（`failure_stage: "resolve"`）。下载阶段：HTTP **403 / 410**（`failure_stage: "download"`）。两处都记 `details.detected_by` |
+
+### 3.2 上游映射（实测，2026-12-09）
+
+两个站点都返回 HTTP **200**：
+
+```json
+{"status":"ok","statusCode":326,"msg":"Invalid link. Enter the Twitter url and try again!"}
+{"status":"ok","statusCode":404,"msg":"Video not found. Maybe the video is private or blocked."}
+```
+
+> **坑**：两种失败里 `status` 都是 `"ok"`。
+> 只判 `status === "ok"` 的实现会把非法链接当成功。**`statusCode` 才是唯一可靠判据。**
+
+404 的文案把「已删除」和「私密」混在一起，上游无法区分。
+因此契约保留粗粒度 `NOT_FOUND`，用 `hint: "private_or_deleted"` 记录这层模糊，
+**不要**为了好看把 404 拆成两个 code——那是在编造上游没有的信息。
+
+### 3.3 retryable 矩阵（强制）
+
+**`retryable` 的语义（唯一权威，先看这里再看矩阵）**
+
+> `retryable` 回答的是：**"重新跑一遍整个事务（重新解析 → 取新的签名 URL → 再下载）有没有可能成功？"**
+>
+> 它**不是**在问"能不能把刚才那个失败请求原样再发一次"。
+
+这个区分是审查单 H1 的根因：插件与安卓对下载阶段 403 都判对了动作（重新解析），
+却因为契约没写清 `retryable` 指什么，一个填 `true`、一个填 `false`。
+**凡是"重新解析可能让它变好"的失败，一律 `retryable: true`**——即使那个具体的 URL 已经彻底死了。
+
+| code | retryable | 重试动作 |
+|---|---|---|
+| `INVALID_URL` | false | 无。换链接 |
+| `NOT_FOUND` | false | 无。换链接 |
+| `PRIVATE` | false | 无。换链接 |
+| `NETWORK_UNREACHABLE` | true | 退避后重试，或换下一个 provider |
+| `RATE_LIMITED` | true | 退避（≥ 数秒），降低并发 |
+| `EXTRACTION_FAILED` | true | 换下一个 provider；全链失败则重试一次 |
+| `URL_EXPIRED` | true | **只能重新解析**，禁止重试死 URL（见下表） |
+
+**`URL_EXPIRED` 的两个触发阶段（审查单 M7）**
+
+| 阶段 | `failure_stage` | 判定 | `retryable` | 唯一合法动作 |
+|---|---|---|---|---|
+| 解析（预检） | `resolve` | `assertFresh()`：`now >= expires_at` | `true` | 重新解析 |
+| 下载（响应） | `download` | 对 `asset.url` 的 GET 返回 **403 或 410** | `true` | 重新解析 |
+
+**下载阶段 403/410 一律归 `URL_EXPIRED`，不归 `PRIVATE`。** 理由（契约内部，不引实现）：
+
+1. **`PRIVATE` 的语义是"换一次解析也不会好"**，而签名 URL 的 403/410 恰恰"重新解析就好了"——
+   这是签名网关最常见的行为（`exp` 到期、token 被轮换、CDN 节点拒绝旧 token）。
+   把可恢复的失败报成终态 `PRIVATE`，会让上层**永久放弃**一个本来能成功的链接。
+2. `PRIVATE` 必须在解析阶段才能判——只有那时我们才有"这是不是受限内容"的上游信号
+   （`statusCode: 403/404` + `msg`）。下载阶段我们只拿到一个来自 CDN 的裸 403，**没有能力**
+   区分"过期"与"受限"，此时选可恢复的那个码，是唯一不丢信息的选择。
+3. 两侧会因此在同一条路径上报同一个码、同一个 `retryable`，实现无需各自解释。
+
+> 反例（**不要这样做**）：下载 403 → `PRIVATE` + `retryable: false`。它把一个
+> "再解析一次就能拿到新 URL"的场景判成死局，用户看到"内容私密"而实际只是链接过了一小时。
+
+### 3.4 失败升级语义
+
+```
+P1 xdown.api ──fail(EXTRACTION_FAILED / NETWORK_UNREACHABLE)──▶ P1 tikvideo.api
+                                                                    │
+                              ┌──fail(INVALID_URL / NOT_FOUND)──────┘  ← 终止：链接本身的问题，换 provider 也一样
+                              ▼
+                        P2 yt-dlp（本机不可用，见 §8）
+                              ▼
+                        P3 native scrape（本机不可达，见 §8）
+                              ▼
+                        返回 ResolveError（含完整 attempts）
+```
+
+规则：
+
+1. **`INVALID_URL` / `NOT_FOUND` / `PRIVATE` 具有终止性**：立即停止升级并返回该错误。
+   **后一档的错误绝不能覆盖前一档的终止性错误。**
+2. 传输类失败（`NETWORK_UNREACHABLE`）与形状类失败（`EXTRACTION_FAILED`）**必须**继续升级。
+3. 每个 provider 最多尝试一次，**不自动重试**；重试由调用方按 §3.3 决定。
+4. `attempts` 必须完整记录降级过程，包括 `skipped` 的档位及跳过原因——否则事后无法解释「为什么没有 P2」。
+
+#### 3.4.1 「不支持的平台」≠「非法链接」（实测踩到过）
+
+`tikvideo.app` 收到 X 链接时返回：
+
+```json
+{"status":"ok","statusCode":326,"p":"twitter",
+ "msg":"The link you want to download belongs to Twitter (X). Use <a ...>xdown.app</a> to download this content."}
+```
+
+这是「**你走错站了**」，不是「链接非法」。如果把它当 `INVALID_URL` 覆盖回去，
+就会出现这种事故（实测复现过）：
+
+```
+xdown.app   -> 404 NOT_FOUND          （真实原因：视频不存在/私密）
+tikvideo.app-> 326 "belongs to Twitter"
+最终返回     -> INVALID_URL           ← 错，把真实原因吃掉了
+```
+
+**判据（审查单 L2：不得依赖英文散文）**
+
+`skipped` 的充分条件是下面两条**同时**成立，二者都是结构性的、与语言无关：
+
+```text
+statusCode == 326  且  typeof p == "string"  &&  p.length > 0
+```
+
+- `statusCode == 326` —— 数字，稳定。
+- `p` —— **机器可读的平台标识**（实测值：`"twitter"`），稳定。
+
+`msg` **不参与判定**，只作为佐证写进该次尝试的 `note`。理由：
+
+1. 判据若依赖 `msg` 里的英文散文（例如匹配 `use .*downloader`），**站点一旦本地化就失效**——
+   同一个 `326` 会从 `skipped` 变成 `INVALID_URL`（终止性码），把整条 P2 路径断掉（§6.4.1）。
+2. 这是真实风险而非假设：审查过程最初就误判过一次"该模式永不命中"，因为看的是文案而非法结构。
+3. `msg` 是给人看的，`p` 是给机器看的。契约只能约束后者。
+
+**判定顺序**（写死，避免两侧各按各的理解）：
+
+1. 先看 `statusCode == 326 && p` 非空 → `outcome: "skipped"`（**不设 `lastError`**），继续升级；
+2. 否则再看 `statusCode` 其它错误码（326 无 `p`、404、403…）→ 按 §3.2 映射。
+   此时 326 映射为 `INVALID_URL`（终止性），因为"当前 provider 是该平台的负责方，但链接不合法"。
+
+> 边界情形：`326` 且 `p` 为空/缺失 → 按 `INVALID_URL` 处理。契约选择**保守**：
+> 没有平台标识就无法证明"不归我管"，此时不该让链条继续升级去掩盖真实原因。
+
+**本地化负例**（`fixtures/raw/neg_unsupported_localized.json`）：`msg` 改成中文
+`"该链接属于 Twitter（X），请使用 xdown.app 下载"`，`p` 仍为 `"twitter"`。
+按旧（散文）判据会漏判成 `INVALID_URL`，按新（结构）判据稳定得到 `skipped`。
+
+同一规则也解释了为什么终止性错误必须**立刻 break**：后续 provider 的 326 天生不可信。
+
+---
+
+## 4. 三条铁律（每一条都有实测证据）
+
+### 4.1 标签不可信 → `quality` 只能由证据推导
+
+实测（`fixtures/positive/b_douyin.json`）：
+
+| 标签 | 实测分辨率 | 契约 `quality` |
+|---|---|---|
+| `Download MP4 [1]` | 720×1280 | **720** |
+| `Download MP4 HD` | 576×1024 | **576** |
+| `Download MP3 …` | 纯音频 | **null**（`not_applicable`） |
+
+**「HD」标签的实测分辨率比不带 HD 的更低。** 任何按标签文本排序/择优的实现都会选错文件。
+
+推导顺序（`quality_source` 随之变化）。**严格优先级，能取高就绝不取低**：
+
+| 档 | `quality_source` | 证据形态 | 何时可用 | 必须伴随 |
+|---|---|---|---|---|
+| 1 | `measured` | 我们自己下载的字节 + 容器探测给出的 `width/height` | 有 `measures`（ffprobe 级） | — |
+| 2 | `derived-url` | 源 URL **路径**里的 `WxH` 段（X：`.../vid/avc1/2160x3050/...`） | 路径含 `/\d+x\d+/` | — |
+| 3 | `provider-metadata` | **provider 声明的**帧几何（P2 yt-dlp 的 `format.width/height`；P3 页面内嵌 JSON 的 `width/height`） | 1、2 都不可得，且 provider 明确给了数字 | **`QUALITY_FROM_PROVIDER_METADATA` 警告（强制）** |
+| 4 | `unknown` | 无任何证据 | 1–3 都不可得 | `QUALITY_UNKNOWN` 警告（强制） |
+| — | `not_applicable` | 非视频（mp3/jpg） | `ext` 不是视频 | — |
+
+取值恒为 `quality = min(width, height)`。
+
+**三者的语义边界（互斥，不能混用）**：
+
+- `measured` —— 我们**观测**到了。字节在手上，容器说多少就是多少。级别最高，任何情况下只要拿到实测就必须改写成 `measured`。
+- `derived-url` —— 我们**从 URL 结构推**出来的。不是观测，但也不依赖 provider 的善意：`2160x3050` 就在路径里，provider 改口也改不掉它。
+- `provider-metadata` —— provider **说**它是多少。既没实测，URL 里也没有几何信息，只剩下对第三方的信任。P2（yt-dlp）与 P3（内嵌 JSON）属于这一档。
+
+> 为什么必须单列而不是塞进 `derived-url`：两者的**可信度与失效模式完全不同**。
+> `derived-url` 的证据就在我们手里；`provider-metadata` 是转述，provider 升级/改口径时会静默失真，
+> 而消费方无从察觉。把它们合并，等于让"转述"冒领"可推导"的可信度——
+> 这也是 `QUALITY_FROM_PROVIDER_METADATA` 警告必须强制存在的原因：它不是装饰，是这一档的唯一外显信号。
+
+**优先级是强制的，不是建议**：若某 asset 的源 URL 路径已含 `WxH`（档 2 可得），
+却标成 `provider-metadata`（档 3），属于**降级使用**，`validate.mjs` 判失败。
+同理，已有 `measures` 却仍标 `provider-metadata` 也判失败。
+
+为什么用**短边**：720×1280 的竖屏视频在业界与播放器里都叫 720p，不叫 1280p；
+只有短边能让竖屏与横屏可比。
+
+> X 样本还揭示了上游标签的取向：标签 `(3050p)` 对应的其实是 `2160x3050` 的**长边**。
+> 契约用短边（2160），标签用长边（3050），两者恒定背离 —— 这就是 `label_quality_hint`
+> 与 `LABEL_USES_LONG_SIDE` 警告存在的原因：把背离记录下来，而不是抹平。
+
+### 4.2 HTML 实体与文件名净化
+
+实测两处：
+
+1. 抖音 MP3 的标签原文是 `Download MP3 &nbsp; &nbsp; &nbsp; &nbsp; &nbsp;`
+   —— 响应里 `&nbsp;` 出现 **5 次**，实际 U+00A0 出现 **0 次**，即**实体未被上游解码**。
+2. 抖音 `Download MP4 [2]` 的 href 里有 **23 个 `&amp;`**。
+   直接拿 href 当 URL 用，查询参数会变成 `amp;mime_type=video_mp4`，CDN 会拒绝。
+   而它的 JWT 解出来的 `url` claim 与 `Download MP4 [1]` **完全相同**（同一份字节）。
+
+要求：
+
+- 读 HTML 的文本与属性前**先做 entity 解码**（named + 数字实体，且要能处理 `&amp;nbsp;` 这类二次转义）。
+- `title` / `label` / `url` / `source_url` / `cover` / `suggested_filename` 里**不允许**残留
+  `&amp;` / `&nbsp;` / `&#NNN;` —— `validate.mjs` 会直接判失败。
+- `suggested_filename` 走**白名单**：字母、数字、`.` `_` `-` 保留，其余（含空格、`[]`、emoji、控制符）
+  折叠成 `_`；再去掉首尾的 `.` 与空格；扩展名保留。Windows 保留设备名
+  （`CON` `PRN` `AUX` `NUL` `COM1-9` `LPT1-9`）加 `_` 前缀。上限 200 字符。
+- 实测反例：参考脚本把 `&` 替换成 `and`，于是在 `_probe_dl/` 里留下
+  `Download_MP3_andnbsp;_andnbsp;…mp3` —— 这种名字就是没先解码、只做了字符替换的后果。
+
+### 4.3 签名 URL 必有寿命 → 过期即重解析
+
+- JWT payload：`{url, filename, nbf, exp, iat}`。
+- 实测：**5/5 个 X 渲染 + 3/3 个抖音资源，`exp - iat === 3600`**。契约把 `ttl_s = 3600` 当常量断言。
+- 因此：
+
+```
+DO    resolve → assertFresh() → 立刻 download → 落盘
+DON'T resolve → 存 URL → 一小时后用这个 URL 下载
+DON'T 下载 403/410 → 重试同一个 URL
+DO   下载 403/410 → 重新 resolve，拿新 URL
+```
+
+- **只缓存元数据，绝不缓存 URL**：`bytes`/`sha256`/`measures` 可以长期复用（它们描述的是内容，
+  内容不会一小时就变），`url`/`gateway_url` 不行。
+- `resolve.mjs` 的 `assertFresh(result)` 就是这条铁律的可执行形式；下载引擎在发第一个字节前必须调用它。
+
+---
+
+## 5. Asset 规范化规则
+
+### 5.1 去重（`ASSET_DEDUPED`）
+
+按 `source_url` **精确字符串**去重，保留首次出现的那个：
+
+- 抖音样本有 **4 个媒体锚点，只有 3 份不同字节**：
+  `Download MP4 [2]` 的直链 href 与 `Download MP4 [1]` 的 JWT `url` claim 完全相同。
+  不去重会下载两份相同文件，且两套实现的 `assets` 数量会不一致（4 vs 3）。
+- 合并后把被吞掉的标签追加进 `labels`，并记一条 `ASSET_DEDUPED` 警告。
+- **不**对 URL 做参数排序/裁剪后再比较：签名参数本身就是身份的一部分，过度归一化会把
+  不同码率误合并。
+
+### 5.2 `ext` 推导
+
+优先级：`filename` 扩展名 → 源 URL 的 `mime_type` 参数 → 源 URL 路径扩展名 →
+路径特征（`/video/tos/` → mp4，`ies-music`/`/music/` → mp3）。
+
+抖音 CDN 路径**没有扩展名**，`mime_type=video_mp4` 是唯一线索；这也是为什么不能只看路径。
+
+### 5.3 `headers`
+
+- `User-Agent` 每个 asset 都必有（两个网关对空 UA 都拒绝）。
+- P1 的两个网关**只需 UA**即可取字节：实测 `dl.snapcdn.app` + 仅 UA → HTTP 200 `video/mp4` 1,638,847 B。
+  所以 `ResolveResult` 里**不存任何 Cookie / 登录态**。
+- 若将来某 provider 需要 `Referer`（P3 原生抓取抖音通常需要 `Referer: https://www.douyin.com/`），
+  由该 provider 填进 `headers`，契约结构不变。
+
+---
+
+## 6. Provider 接口
+
+### 6.1 签名（Node 参考实现）
+
+```ts
+type Platform = 'x' | 'douyin' | 'tiktok' | 'unknown';
+
+interface ResolveInput {
+  url: string;              // 用户原样输入
+  platform: Platform;       // detectPlatform(url)
+  timeoutMs?: number;       // 默认 30000
+}
+
+interface Provider {
+  readonly id: 'xdown.api/ajaxSearch' | 'tikvideo.api/ajaxSearch' | 'yt-dlp' | 'native.douyin' | 'native.tiktok';
+  accepts(platform: Platform): boolean;
+  /** 只返回 ResolveResult 或 ResolveError；不抛出未分类异常 */
+  resolve(input: ResolveInput): Promise<ResolveResult | ResolveError>;
+}
+
+/** 链式执行器：按 §3.4 升级，聚合 attempts */
+interface Resolver {
+  resolve(url: string): Promise<ResolveResult | ResolveError>;
+}
+```
+
+### 6.2 签名（Kotlin 侧对应形态）
+
+```kotlin
+enum class Platform { X, DOUYIN, TIKTOK, UNKNOWN }
+
+interface Provider {
+    val id: String
+    fun accepts(platform: Platform): Boolean
+    suspend fun resolve(input: ResolveInput): ResolveOutcome
+}
+
+sealed interface ResolveOutcome {
+    data class Ok(val result: ResolveResult) : ResolveOutcome
+    data class Err(val error: ResolveError) : ResolveOutcome
+}
+```
+
+约定：
+
+- `ResolveResult` / `ResolveError` 的 JSON 字段名与本文一致；Kotlin 用 `@SerialName` 显式绑定，
+  **不要**依赖命名策略转换。
+- `assets[]` 的顺序**不携带语义**，两侧都不得依赖 `assets[0]` 是最高画质。
+- 时间一律 ISO-8601 UTC 带 `Z`。`ttl_s` 是整数秒。
+
+### 6.3 P1 请求契约（实测可复现）
+
+```
+POST https://xdown.app/api/ajaxSearch
+POST https://tikvideo.app/api/ajaxSearch
+
+Content-Type: application/x-www-form-urlencoded; charset=UTF-8
+User-Agent:      Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36
+X-Requested-With: XMLHttpRequest
+Referer:         https://<host>/en
+Origin:          https://<host>
+body:            q=<urlencode(链接)>
+```
+
+- `X-Requested-With` **必须**带：缺了它服务器返回 HTML 页面而不是 JSON。
+- 响应：`{"status":"ok","data":"<HTML 片段>"}` 或 `{"status":"ok","statusCode":326|404,"msg":"…"}`。
+- HTML 里的下载锚点：`class` 含 `tw-button-dl`（xdown）/ `tik-button-dl`（tikvideo），
+  统一带 `button dl-success`。
+- 网关：`https://dl.snapcdn.app/get?token=<JWT>`，JWT 第 2 段 base64url 解出真实源 URL。
+
+### 6.4 优先级链（按**实测能力**排序，不是喜好）
+
+| 平台 | 顺序 | 依据 / 实测状态 |
+|---|---|---|
+| `x` | `xdown` → `tikvideo` | xdown 实测返回 5 档 + 封面；**tikvideo 明确不支持 X**（326 + `p:"twitter"`），实际会被跳过 |
+| `douyin` | `tikvideo` → `xdown` | tikvideo 实测返回 3 份资源且全部下载成功；xdown 对抖音未验证 |
+| `tiktok` | `tikvideo` → `xdown` | 同源实现，未单独实测（`platform=tiktok` 尚无正向语料） |
+| `unknown` | `xdown` → `tikvideo` | 兜底 |
+
+两个 host 遵同一请求契约，但**平台覆盖不同**：它们是"按平台互补"而不是"任意互相兜底"。
+把这一点写清楚，比假装两站都能处理所有链接更接近事实——也直接决定了 §3.4.1 的跳过规则。
+
+#### 6.4.1 P2 必须先于 P1 试的顺序（审查单 H2）
+
+上表只覆盖 P1 内部两个 host 的先后。**P2（yt-dlp）在链里的位置**按下表：
+
+| 输入平台 | 完整链 | 首跳 |
+|---|---|---|
+| **P1 覆盖的平台**（`x` / `douyin` / `tiktok`） | `P1 xdown` → `P1 tikvideo` → `P2 yt-dlp` → `P3 native` | **P1** |
+| **P1 不覆盖的一切**（`unknown` 及其它站点） | **`P2 yt-dlp`** → `P1 xdown` → `P1 tikvideo` → `P3 native` | **P2** |
+
+**为什么非 P1 平台必须先试 P2，而不是先问 P1：**
+
+1. **P1 对不覆盖的 host 一律回 `statusCode: 326`**，且报文里是一句"这个链接属于 XX 站，去用
+   XX 下载器"（实测：tikvideo 收到 X 链接即如此，见 §3.4.1）。这个回答**不携带**任何关于
+   "内容到底存不存在"的信息。
+2. 若先问 P1，`326` 会被映射成 `INVALID_URL`（**终止性**码，§3.4），链条当场断掉，
+   **P2 永远轮不到**——而 P2 恰恰是这些平台唯一可能成功的路径。
+3. 所以顺序不是"哪个强先试哪个"，而是**"谁有资格回答先问谁"**：对一个 P1 明确不支持的 host，
+   先问 P1 只会得到一个假答案。
+
+> 这条与 §3.4 的终止性规则是**配套**的：终止性码让链条立刻停，因此必须保证"会被误判成
+> 终止性码的 provider"排在有能力回答的 provider **之后**。
+
+**过渡状态登记（t15）**：`android-app` 目前对非 P1 平台仍是 `[P1, P2]` 首跳 P1，属**已知过渡差异**，
+不是契约许可。t15 的验收要求是"非 P1 平台首跳必须是 P2"。
+
+---
+
+## 7. 限流与合规
+
+- **≤ 1 请求/秒**，串行，无并发，无自动重试。`tools/probe/lib/http.mjs` 用模块级单例
+  强制 1100ms 间隔，任何 provider/工具都绕不过去。
+- 只读第三方站点；不登录、不携带 Cookie、不绕 DRM、不批量抓取。
+- 只处理公开内容。
+- 每次运行把请求写进 `tools/probe/logs/requests.jsonl`（append-only），
+  `validate.mjs` 依据 `started_at`/`epoch_ms` 计算相邻间隔并断言 ≥ 1000ms。
+  > 日志同时记录 `started_at` 与 `finished_at`：只记「完成时刻」会让
+  > 「8 秒超时后紧接一次快速失败」看起来像 77ms 的违规间隔。间隔一律按**发起时刻**算。
+
+---
+
+## 8. 本机已知不可用路径（如实记录，不要写进默认路径）
+
+| 路径 | 实测结果 | 契约处置 |
+|---|---|---|
+| `v.douyin.com` 直连 | 8s 超时（`TimeoutError`） | P3 不可用，`outcome: skipped` |
+| `x.com` 直连 | TLS 重置 `WinError 10054` | P3 不可用 |
+| `yt-dlp 2026.12.06` 抖音短链 | `Read timed out` | P2 不可用 |
+| `yt-dlp 2026.12.06` X 链接 | `ConnectionResetError 10054` | P2 不可用 |
+| `video.twimg.com` | TLS 重置 | **必须走 `dl.snapcdn.app` 网关**，源 URL 只作 `source_url` 记录 |
+| `pbs.twimg.com` | 可达 | 封面可用 |
+| `dl.snapcdn.app` | 可达，HTTP 200 `video/mp4` | P1 下载通道 |
+
+结论：**P2/P3 在本机是声明可用、实际不可用**。契约把它们保留在链里并标注
+`skipped`，但默认路径必须只依赖 P1；任何把 P2 写成默认的实现，在本机一定失败。
+手机侧网络可能与 PC 不同，故安卓侧需先做连通性探针，再决定是否启用 P2/P3。
+
+---
+
+## 9. 可复现性与验收
+
+```bash
+# 1) 全量契约检查（离线）：schema + 不变式 + 输入归一化 + 离线复放一致性 + 限流审计 + 预检自检
+node tools/probe/validate.mjs
+
+# 1b) 交叉验证：契约语料 × 各 shell 的**实际**实现（发现"两套实现各自漂移"）
+node tools/probe/crosscheck.mjs          # 有分歧即 exit 1
+node tools/probe/crosscheck.mjs --informational   # 只报告
+
+# 2) 变异自检：故意注入 14 种契约违规，验证检查器真的会拒绝
+node tools/probe/selftest.mjs
+
+# 3) 线上解析（每个链接 1 次请求）
+node tools/probe/resolve.mjs 'https://x.com/0xKapri/status/2128999229636891005'
+node tools/probe/resolve.mjs 'https://v.douyin.com/wbFtQ58c5NI/'
+
+# 4) 离线复放（0 次请求，与线上结果逐字段一致）
+node tools/probe/resolve.mjs --replay fixtures/raw/b_douyin_tikvideo.json
+
+# 5) 预检过期（注入时钟，不必真的等一小时）
+node tools/probe/resolve.mjs --replay fixtures/raw/a_x_xdown.json --assert-fresh --now 2026-12-09T07:00:00Z
+#    -> exit 2 / URL_EXPIRED / retryable=true
+
+# 6) 重新采集 / 重新实测（需要联网 / 已有本地文件）
+node tools/probe/capture.mjs --case b_douyin_tikvideo
+node tools/probe/measure-fixtures.mjs
+```
+
+**离线复放（parity）是本契约的核心保证**：任一正向语料都能由其
+`provider_chain[0].snapshot_ref` 指向的原始字节重新推导出**逐字段相同**的结果。
+线上运行也会把自己的上游字节写进 `tools/probe/.cache/snapshots/<sha16>.json` 并回填
+`snapshot_ref`，所以**任何一次线上失败都可以离线复现**。
+
+> Kotlin 侧要用同一套语料自证：读 `fixtures/raw/*.json` → 跑自己的解析 →
+> 与 `fixtures/positive/*.json` 逐字段比对。这就是"双实现一致性"。
+
+`validate.mjs` 的 parity 检查会把每个正向语料**重新推导一遍**再逐字段比对，只忽略
+`elapsed_ms`（墙钟噪声，不属于契约）。其余字段——包括 `verified.at`——必须完全一致。
+
+---
+
+## 10. Kotlin 实现检查清单
+
+- [ ] 输入先经 §11 归一化：从原文提取首个 http(s) URL，再跑严格校验；**绝不**用 `^https?://` 锚定预检
+- [ ] URL 主体按 §11.2 的 **ASCII 白名单**判定，**不使用 `\s`**（Java 与 JS 的 `\s` 不等价）
+- [ ] 提取不到 URL ⇒ `INVALID_URL` 且 **0 网络请求**（不把原文发往第三方）
+- [ ] `statusCode` 判错，**不**看 `status`（§3.2 的坑）
+- [ ] entity 解码先于一切文本/属性处理，含二次转义
+- [ ] `quality` 只来自 `measured` / `derived-url` / `provider-metadata` 三档之一，`null` 不被"补全"
+- [ ] `quality_source` 取**可得档位中的最高档**：有实测就 `measured`，有 URL 几何就 `derived-url`，两者皆无才 `provider-metadata`；降级使用判失败
+- [ ] 标 `provider-metadata` 的 asset **必须**同时带 `QUALITY_FROM_PROVIDER_METADATA` 警告（provider 声明 ≠ 实测）
+- [ ] 不按 `label` / `is_hd_hint` 排序或默认选择
+- [ ] `assets` 按 `source_url` 精确去重
+- [ ] `suggested_filename` 白名单净化 + Windows 保留名 + ≤200
+- [ ] `expires_at`/`ttl_s` 落库；下载前 `assertFresh`
+- [ ] 403/410 后**重解析**，不重试原 URL
+- [ ] 只存元数据，不存 URL
+- [ ] `provider_chain` 完整，含 `skipped`
+- [ ] 请求串行且间隔 ≥ 1s
+- [ ] 输出能通过 `fixtures/` 的全部检查
+
+---
+## 11. 输入归一化（Input Normalization）
+
+> 本节是**唯一权威**的提取规范。Node（DSH 插件）与 Kotlin（安卓 App）必须**逐字符等价**。
+> 参考实现：`tools/probe/lib/input.mjs`（`extractFirstUrl`）。
+> 语料：`fixtures/input/`（21 条，全部承重——每条都能抓住至少一个真实实现缺陷）。
+> 门禁：`validate.mjs` 的 `input-normalization` 类；`selftest.mjs` 用 10 个 mutant 反证语料有牙。
+
+### 11.0 为什么需要这一节
+
+用户复制的是**分享原文**，不是链接：
+
+```
+5.89 复制打开抖音，看看【The wang的作品】大肥鱼AI助力，一张图就能画PCB✨ 我用大肥鱼A... https://v.douyin.com/wbFtQ58c5NI/ :6pm 05/26 Q@K.Ji kcN:/
+```
+
+它以 `5.89` 开头。任何把预检写成 `^https?://` 的实现，都会在**用户最高频的路径**上直接
+判 `INVALID_URL` 并且 0 请求——而 44 项契约门禁全绿，因为**所有语料都是裸链接**。
+
+> 这次要修的不是那个 if，是语料的**类别缺失**。所以本节交付的是「规范 + 语料 + 门禁」三件套，
+> 而不是一句"记得先 trim"。
+
+### 11.1 入参与出参
+
+| 方向 | 名称 | 类型 | 语义 |
+|---|---|---|---|
+| 入 | `raw` | string | 用户原样输入：可能含前后空格、中文、表情、多行、HTML 实体残留 |
+| 出 | `raw` | string | **原样回显**。不 trim、不解码、不改写——错误详情要能还原用户到底粘了什么 |
+| 出 | `extracted_url` | string \| null | 提取到的第一个 http(s) URL；取不到为 `null` |
+| 出 | `platform` | `x\|douyin\|tiktok\|unknown` \| null | **只**由 `extracted_url` 的 host 判定；`extracted_url` 为 null 时也是 null |
+
+### 11.2 提取算法（写死，逐字符）
+
+**第 1 步 · 实体解码（只作用于匹配副本，`raw` 不变）**
+
+把 HTML 实体解码**恰好一层**后再匹配。
+
+**URL 上下文的解码表是白名单，只有五项**（十六进制前缀 `x`/`X`、尾数大小写通吃）：
+
+| 实体 | 解码为 | 作用 |
+|---|---|---|
+| `&nbsp;` `&#160;` `&#xa0;` | **U+00A0**，或任何**等价的单字符分隔** | 必须让它"不再是可打印 ASCII"，从而天然终止 URL（见第 3 步） |
+| `&amp;` `&#38;` `&#x26;` | `&` | 否则查询串变成 `amp;c=2`，那是**另一个资源** |
+| **其它一切实体** | **原样保留** | `&copy;` `&lt;` `&gt;` `&quot;` `&apos;` `&#1234;` 都不猜 |
+
+**只解一层，不得递归。** `&amp;amp;` 必须解成 `&amp;`，**不是** `&`。
+
+> 为什么这条不能"顺手多解几层"：用户文本里可能字面写着 `&amp;`（他就想表达 `&amp;`）。
+> 再解一层会把它改写成 `&`，**改变 URL 语义**，并制造新的等价类问题——
+> 同一个 URL 会因为"被转义过几次"而变成多个不同的串，去重与缓存全部失真。
+> 递归解码看起来"更彻底"，实际是把不可逆的信息损失伪装成规范化。
+>
+> 由 `fixtures/input/22-entity-double-escaped.json` 钉住；
+> `selftest.mjs` 的 `recursive-entity-decode` mutant 专门反证它。
+
+> **关于 `&nbsp;` 族解码成什么（审查单 M1）**：契约只约束**可观测结果**——
+> 解码后该位置必须**不再是可打印 ASCII**（推荐 U+00A0），因而成为 URL 终止符。
+> 具体码位在输出里**永不可见**（它一定在 `extracted_url` 之外），
+> 所以写死 `U+00A0` 是一条不可观测的约束，只会白白制造实现分歧。
+> 实测两侧都解成普通空格 `U+0020`，同样满足可观测要求，**不算违约**。
+> 契约应当约束可观测行为，不约束不可观测的中间步骤。
+
+**为什么"不猜"是硬规则**：用户贴的 `…?t=&copy;x` 里 `&copy;` 完全可能是他想要的字面量。
+把它猜成 `©`（非 ASCII）会让提取在这一步截断成 `…?t=`，**等于替用户改写链接并指向另一个资源**。
+未知实体原样保留，最坏结果是 URL 取错但可预测；猜错则是静默的语义改写。
+
+- 不做 URL 百分号解码（`%26` 保持原样：它属于 URL 本身）。
+- 注意：解码后 `extracted_url` 可能**不是** `raw` 的字面子串。这是预期行为。
+- 解完仍要跑第 3 步（CJK 截断）与第 4 步（尾部标点剥离），顺序不可颠倒。
+
+#### 11.2.1 两个解码器，规则相反——禁止合并
+
+同一条流水线上有**两个**实体解码器，规则**故意相反**：
+
+| 上下文 | 递归 | 命名实体表 | 目标 | 参考实现 |
+|---|---|---|---|---|
+| **URL 提取** | **单层** | **白名单**：`amp`/`nbsp` + 数字 `38`/`160`，其余原样 | 精确还原**资源地址** | `tools/probe/lib/input.mjs` |
+| **标签/文本归一化** | **可递归**（限次） | **宽表**（`&copy;`→©、`&eacute;`→é…） | 读懂**人类文案** | `tools/probe/lib/entities.mjs` |
+
+两者不是重复代码，是**两种语义**：
+
+- HTML 文本上下文里，上游确实会双重转义（实测 `&amp;nbsp;` 之类），递归解码才是对的；
+  那里面对的是给人看的标题，`&copy;` 就该显示成 ©。
+- URL 上下文里，目标是"这个字节序列究竟指向哪个资源"。递归会制造新的等价类，
+  猜实体则是在替用户改写链接。
+
+> ### ⛔ 禁止把两个解码器合并
+>
+> 看起来是重复代码，实际是两种语义：**一个在还原资源的地址，一个在还原人类的文字**。
+> 合并后必然有一侧被破坏——这已经在审查中出现过：安卓侧 `core/Text.kt` 的
+> `decodeEntities` 是宽表 + 3 轮（正确的**标签**语义），若被复用到 URL 提取，
+> `&copy;` 会变 ©、`&amp;amp;` 会解到底，链接随即指向别处。
+>
+> 判据：**函数名里带 `Url`/提取语义的，用白名单单层；带 `Html`/`Text`/标签语义的，用宽表递归。**
+> 两条路径必须各自有单元测试，且**不得互相调用**。
+
+**可判定断言（URL 上下文）**：
+
+| 输入片段 | 必须得到 | 不得得到 |
+|---|---|---|
+| `&amp;amp;` | `&amp;` | `&` |
+| `&amp;` | `&` | `&amp;` |
+| `&#38;` `&#x26;` `&#X26;` | `&` | 原样 |
+| `&#160;` `&#xa0;` `&#XA0;` | **非可打印 ASCII**（U+00A0 或等价分隔符） | 字面 `&#160;` 留在输出里 |
+| `&copy;` `&lt;` `&gt;` `&quot;` | **原样保留** | `©` `<` `>` `"` |
+
+对应语料：`22-entity-double-escaped`、`23-numeric-entities`、`24-entity-not-guessed`、
+`25-entity-hex-variants`。对应 mutant：`recursive-entity-decode`、`reuse-html-decoder`、
+`named-entities-only`。
+
+**第 2 步 · 定位首个 scheme**
+
+在解码后的文本上，找第一个匹配 `https?://`（大小写不敏感）的位置。
+**取第一个，不取最后一个**：URL 自身可能带 `?`/`&`/`%2F` 编码的链接，越靠后的"链接"越可能是噪音。
+
+**第 3 步 · 向后消费 URL 主体（核心规则）**
+
+> **URL 主体 = 可打印 ASCII（U+0021–U+007E），去掉 `"` `'` `<` `>` `` ` `` `\` 六个字符。**
+>
+> 除此之外的**任何**字符都是终止符。**不读"空白清单"，不写 `\s`。**
+
+这一条不是风格选择，是因为 `\s` 在两种语言里不等价（实测，非推断）：
+
+| 字符 | Java 21 `\s` | Node 24 `\s` | 本规则 |
+|---|---|---|---|
+| U+3000 全角空格 | **不匹配** | 匹配 | 终止符 ✅ |
+| U+00A0 nbsp | **不匹配** | 匹配 | 终止符 ✅ |
+| U+200B 零宽空格 | 不匹配 | **不匹配** | 终止符 ✅ |
+| U+FEFF BOM | 不匹配 | 匹配 | 终止符 ✅ |
+| CJK `好` / emoji `😀` | 不匹配 | 不匹配 | 终止符 ✅ |
+
+两侧都写 `\s`，同一段 `…/abc　后面的话` 会得到不同结果：JS 截断正确，Kotlin 把
+`　后面的话` 一起吃进 URL——**等于把用户的中文原文发给第三方站点**。
+照抄"空白清单"也救不了，因为 JS 的 `\s` 又漏掉 U+200B。
+
+用 ASCII 白名单则**这个问题根本不成立**：`\s` 一词不再出现，上表 15 个字符全部由
+"非 ASCII ⇒ 终止"统一覆盖。**规范正文以本规则为准，字符清单只是它的推论。**
+
+> **白名单 vs 黑名单是一类结构性缺陷，不是个别字符的疏漏。**
+>
+> 实测教训：契约正文写白名单，两个实现却都写成黑名单（`[^\s"'<>]` + 零宽 + CJK 截断）。
+> 两套规则**只在"双方都没显式提到"的字符上分歧**——反引号、反斜杠、`§`、`©`、
+> emoji（U+1F600）、西里尔文（U+0430）、DEL（U+007F）…… 25 条语料一条都没覆盖，
+> 于是 **25/25 全绿却是假的**。最严重的是 emoji 与西里尔文：CJK 截断区段覆盖不到它们，
+> 会整段被吞进 URL 发给第三方站点。
+>
+> 因此采用**两道防线**：
+> 1. **语料类 `charset`**：`fixtures/input/26–34`，逐字符钉住分歧带（含必须保留的 `~` 与 `|`）；
+> 2. **N3 结构性断言**：不看语料，直接断言任一实现输出的每个字符都在白名单内。
+>    `validate.mjs` 与 `crosscheck.mjs` 都执行它，所以语料没写到的新字符也跑不掉。
+'
+
+等价的分隔符清单（供 reviewer 核对，不是实现依据）：
+`U+0020`、`U+0009`、`U+000A`、`U+000D`、`U+3000`、`U+00A0`、`U+2000–U+200A`、`U+202F`、
+`U+205F`、`U+FEFF`、`U+200B`、`"`、`'`、`<`、`>`、`` ` ``、`\`，以及**全部**非 ASCII 字符。
+
+CJK/全角截断（推论）：URL 开始后遇到 `U+2E80–U+303F`、`U+3400–U+4DBF`、`U+4E00–U+9FFF`、
+`U+F900–U+FAFF`、`U+FF00–U+FFEF` 中任一字符即截断。ASCII 白名单涵盖这些区间，且**多涵盖**了
+emoji 与其它文字系统。
+
+**第 4 步 · 尾部净化（反复剥离直到稳定）**
+
+> 这里有两张**作用域不同**的表。它们回答的不是同一个问题，所以一个字符同时出现在两张表里
+> **不构成矛盾**。历史上因为没把作用域写出来，`?` 曾被读成"既该剥又绝不剥"（审查单 M6）。
+> 因此下面按作用域命名：
+
+**表 A · `SENTENCE_TRAILING_STRIP`（句子尾巴，只作用于"最后一个字符"）**
+
+当且仅当下列字符出现在**候选 URL 的末尾**时，剥掉它；重复直到末尾不再是这些字符。
+
+- ASCII 句末标点：`.` `,` `;` `:` `!` `?`
+- 右括号：`)` `]` `}` `>`
+- 引号：`"` `'`（第 3 步已排除，列出仅为完整性）
+
+中文标点 `。，、；：！？）」』】》〉…·` **不需要**列在这里：它们非 ASCII，第 3 步已终止。
+
+**表 B · `URL_BODY_KEEP`（体内合法，决定"何时截断"，与末位无关）**
+
+下列字符出现在 URL **中间**时，**绝不**作为截断依据——它们属于 URL 本身：
+
+`/` `=` `&` `%` `?` `#` `_` `-` `~` `+`
+
+`https://v.douyin.com/wbFtQ58c5NI/` 必须**原样保留结尾 `/`**（`/` 不在表 A 里）；
+`?s=20`、`_t=8abc` 这类分享参数是资源身份的一部分，**不得当"追踪参数"净化掉**。
+
+**两张表如何共同决定 `?`（审查单 M6 的裁决点）**
+
+| 位置 | 依据 | 结果 |
+|---|---|---|
+| `?` 在 URL **中间**（`…/a?b=1`） | 表 B | 保留，不截断 |
+| `?` 是**最后一个字符**（`…/a?b=1?` 或 `…/a?`） | 表 A | 剥掉 |
+
+裁决为"末尾剥"的**契约内部理由**：
+1. 末尾裸 `?` 表示**空查询串**，剥掉它不丢失任何查询数据（RFC 3986 里 `…/a?` 与 `…/a` 是
+   两个 URI，但解析结果、取媒体字节完全一致，本系统不依赖这个区别）；
+2. 反过来若规定"`?` 永不在末尾剥"，就必须为它单开一条例外，并解释**为什么 `!` `,` `.` 要剥
+   而 `?` 不剥**——三条实现都要多维护一张"结构 vs 句子"的分类表，**分歧面积反而变大**；
+3. 规则应当少自由度：表 A 只问"是不是最后一个字符"，表 B 只问"是不是在中间"，两者不重叠。
+
+> 注：**"两个实现当前都剥 `?`"不作为本条的理由**。实现不是契约的依据（团队红线：
+> 契约向实现靠是 bug）。此处仅记录"该裁决不产生迁移成本"这一副作用。
+
+> **已知限制 #1：成对括号会被破坏**
+>
+> 右括号**无条件**剥离，因此 `https://en.wikipedia.org/wiki/Foo_(bar)`
+> 会被剥成 `…Foo_(bar`（丢失结尾括号，该 URL 随即不可用）。
+>
+> 采纳理由：x.com / douyin.com / tiktok.com 的媒体 URL 不以右括号结尾，这条路径到不了；
+> 而"无条件剥离"在 Kotlin 里只需一行字符集，**不会写偏**。
+> 「两个实现绝不分歧」优先于「覆盖一个到不了的边界」。
+>
+> **可选规则（记录备查，当前不采纳）**：
+> 「闭括号仅在其开括号不在匹配串内时才剥离」——即只剥**不配对**的右括号。
+> 它能把 `Foo_(bar)` 判对，且对 `(https://x.com/a)` 的行为不变。
+> 若要采纳，必须**同时**改本文件、两侧实现与 `fixtures/input/13-*` 的期望值，缺一不可。
+> 单侧"顺手改良"会立刻制造分歧。
+>
+> 该取舍由 `fixtures/input/13-closing-closer-stripped.json` 钉住；
+> `selftest.mjs` 的 `no-closer-strip` mutant（只剥句末标点、不剥括号）反证它确实被约束。
+
+> **已知限制 #3：首个 scheme 若无 body，不向后搜索（审查单 P05）**
+>
+> 输入 `https:// https://x.com/a` 的结果是 **`null`**，不是第二个链接。
+> 依据：§11.2 第 2 步"取第一个 scheme"是**确定且有限**的规则，第 5 步的接受条件只作用于
+> 那个唯一候选；不引入"候选不合格就继续向后扫"的回溯。
+>
+> **裁决理由（契约内部，不引用任何实现的行为）**：
+> 1. **全函数性**：规则对任意输入都有唯一确定结果，无需定义"最多回溯几次"、"回溯起点在哪"
+>    ——每多一个未定义的自由度，就多一处两侧可能写偏的地方；
+> 2. **保守优先**：畸形输入得到 `null` ⇒ `INVALID_URL` + **0 请求**（不变量 N1），
+>    是最不可能造成意外外发的结局；
+> 3. **不是真实输入形态**：用户真实粘贴的是分享文案（`fixtures/input/01`），
+>    或裸链接（`04`）。"半截 scheme + 空格 + 链接"不是任何一种实际复制粘贴的产物。
+>
+> 钉住用例：`fixtures/input/38-empty-scheme-then-url`（expected = `null`）。
+> **替代方案（记录备查，当前不采纳）**：允许"候选不合格则从 `schemeIndex + 1` 继续扫描"，
+> 结果会是第二个链接。若采纳，必须同时改契约、三侧实现与该用例的期望值——缺一即分歧。
+
+> **已知限制 #2：非 ASCII 路径会被截断**
+>
+> `…/wiki/中文` 这类未百分号编码的路径会在首个非 ASCII 字符处截断。
+> 短视频平台的 URL 全为 ASCII，故接受。需要支持时，必须先把路径百分号编码再进本流程。
+
+**第 5 步 · 接受条件**
+
+`extracted_url` 必须同时满足：
+
+1. 长度 > `len("https://")`；
+2. 能被 URL 解析器解析；
+3. scheme 是 `http` 或 `https`；
+4. host 非空。
+
+> 故意**不要求** host 含 `.`：那会多出一条两侧都要记的规则，而未知域名本来就该落
+> UNKNOWN 链由 provider 判定（见 §11.4）。`https://localhost:8080/x` 会被提取，
+> 然后在下游被 provider 以 `statusCode:326` 拒绝——这是设计，不是漏洞。
+
+**第 6 步 · 定平台**
+
+`platform = detectPlatform(extracted_url)`（§6.4 的 host 规则）。**绝不看原文。**
+
+### 11.3 不变量（可判定断言）
+
+| # | 断言 | 判定方法 |
+|---|---|---|
+| N1 | `extracted_url == null` ⇒ 上层必须返回 `INVALID_URL`、`retryable:false`，且**发出 0 个网络请求** | 请求日志条数在调用前后不变 |
+| N2 | `extracted_url != null` ⇒ `platform` 只由该 URL 的 host 决定 | 原文含"抖音"但链接是 tiktok.com ⇒ `platform` 必须是 `tiktok` |
+| N3 | `extracted_url` 的**每个字符**都落在白名单：`U+0021–U+007E` 且不属于 `"` `'` `<` `>` `` ` `` `\` | 逐字符判定；**与语料无关**，任一实现输出都适用 |
+| N4 | `extracted_url` 不得含 HTML 实体残壳 | 不得出现 `&nbsp;` `&amp;` `&#` |
+| N5 | 纯文本（无 `https?://`）⇒ `null` | 语料 `06-no-url` |
+| N6 | 多个 URL ⇒ 返回**第一个** | 语料 `07-multiple-urls` |
+| N7 | 裸 URL ⇒ 原样返回（identity，不做任何"规范化"） | 语料 `04-bare-url`、`21-trailing-slash-preserved` |
+| N8 | `raw` 原样回显，不 trim、不解码 | 断言输出 `raw === 输入` |
+| N9 | 提取结果与输入长度无关 | 语料 `14-very-long-2000+`（4446 字符） |
+
+**N2 是最容易被"顺手实现"破坏的一条**：从原文里看到"抖音""TikTok"就猜平台，
+在抖音分享模板里嵌着 tiktok.com 链接时会判错平台，进而走错 provider 链。
+`fixtures/input/02-tiktok-share-blob.json` 就是为此构造的（原文写"复制打开抖音"，链接是 tiktok.com）。
+
+### 11.4 红线：放宽的是「输入形态」，不是「平台白名单」
+
+```
+✅ 允许：`看这个https://v.douyin.com/abc/好继续`   → 提取出 v.douyin.com 链接
+✅ 允许：`https://unknown-site.example/x`          → 提取出 URL，platform=unknown，走 UNKNOWN 链
+❌ 禁止：`这是一段没有链接的中文`                    → 必须 null，0 请求
+❌ 禁止：`v.douyin.com/abc`（无 scheme）            → 必须 null（不猜 host、不"补全"）
+❌ 禁止：`ftp://x.com/a` / `magnet:?xt=…`          → 必须 null（只认 http/https）
+```
+
+提取失败时**绝不允许**把原文当 URL 发给第三方。这条不是洁癖：把任意用户文本 POST 到
+`xdown.app/api/ajaxSearch`，等于把用户的聊天内容/隐私文本外泄给第三方站点。
+
+> 可判定形式：`extracted_url == null ⇒ 请求计数增量 == 0`（N1）。
+> `validate.mjs` 的 `selfcheck` 类已用 `ftp://nope` 与纯中文实测这条。
+
+### 11.5 两侧对齐自查
+
+两侧都要用同一套语料自证：
+
+```bash
+# Node 侧：契约语料 × 实际实现（插件、参考实现），有分歧 exit 1
+node tools/probe/crosscheck.mjs
+
+# Kotlin 侧：读 fixtures/input/*.json → 对 input 跑自己的提取 → 逐条比对
+#   expected_extracted_url / expected_platform，全等才算通过。
+```
+
+> **为什么 `validate.mjs` 不够**：它只验证「契约语料 vs 契约参考实现」。
+> 这在结构上无法发现"两套实现各自漂移"——而本次 bug 的根因正是如此。
+> 交叉验证必须拿**实际发布的实现**去跑契约语料，这就是 `crosscheck.mjs`。
+
+`selftest.mjs` 里的 10 个 mutant 是**已知会犯的错**，可当作负面样例：
+
+| mutant | 对应的错误写法 |
+|---|---|
+| `no-trailing-strip` | 不剥尾部标点 |
+| `cjk-glued-into-url` | 用 `[^\s"'<>]+`（中文被吞进 URL） |
+| `any-text-is-link` | 取不到链接就把整段文本当链接 |
+| `last-url-wins` | 多个 URL 取最后一个 |
+| `ascii-whitespace-only` | 只把 ASCII 空白当分隔符（U+3000/nbsp/零宽失效） |
+| `no-entity-decode` | 不解 HTML 实体（`&nbsp;` 残留、`&amp;` 未转义） |
+| `no-closer-strip` | 只剥句末标点、不剥右括号 |
+| `strips-trailing-slash` | "清理过度"，把 `/` `=` `&` `%` `#` 也剥掉 |
+| `drops-tracking-params` | 把 `?s=20`、`_t=…` 当追踪参数删掉 |
+| `platform-from-raw-text` | 从原文关键词猜平台（违反 N2） |
+
+**这 10 个 mutant 每一个都被至少 1 条语料判错；21 条语料每一条都至少抓住 1 个 mutant。**
+语料与 mutant 互为对照：没有 mutant 的语料是装饰，没有语料的 mutant 是空谈。
+
+---
+
+## 附录 A：实测数据（`fixtures/measurements.json`）
+
+| 样本 | 标签 | 实测分辨率 | quality | 字节数 | sha256（前 16） | 容器/编码 |
+|---|---|---|---|---|---|---|
+| A (X) | `Download MP4 (676p)` | 480×676 | 480 | 1,638,847 | `aa8641750514109d` | mp4 / h264 + aac, 25.000s |
+| B (抖音) | `Download MP4 [1]` | 720×1280 | 720 | 2,532,434 | 见 measurements | mp4 / h264 + aac, 30.000s |
+| B (抖音) | `Download MP4 HD` | 576×1024 | 576 | 2,123,729 | 见 measurements | mp4 / h264 + aac, 30.000s |
+| B (抖音) | `Download MP3` | — | null | 481,892 | 见 measurements | mp3, 30.041s |
+
+X 样本的 5 个渲染（`quality` 由 URL 推导，`label_quality_hint` 为标签长边）：
+
+| 标签 | 源路径几何 | `quality` | `label_quality_hint` |
+|---|---|---|---|
+| `(3050p)` | 2160×3050 | 2160 | 3050 |
+| `(1524p)` | 1080×1524 | 1080 | 1524 |
+| `(1016p)` | 720×1016 | 720 | 1016 |
+| `(676p)` | 480×676 | 480（已实测） | 676 |
+| `(450p)` | 320×450 | 320 | 450 |
+
+抖音样本的锚点账目：6 个 `<a>`，其中 4 个是媒体锚点，去重后 **3** 个 asset。
+
+## 附录 B：变更记录
+
+| 版本 | 变更 |
+|---|---|
+| v1 | 初版。基于 2026-12-09 对 xdown.app / tikvideo.app 的实测：X 6 asset（5 视频 + 1 图）、抖音 4 锚点→3 asset。 |
+| v1.1 | `quality_source` 增 `provider-metadata` 档并强制配套警告（t11）。 |
+| v1.2 | 新增 §11 输入归一化：分享原文 → 首个 http(s) URL；ASCII 白名单取代 `\s`；`fixtures/input/` 21 条语料 + 10 个 mutant 反证（t12）。 |
+| **v1.3** | **修 t6 审查的 4 处契约自身缺陷 + 1 处裁决（t16）**：<br>· **M5** §2.1 `source_url` 改为"实际被解析的链接"（原写"用户原样输入"，与 §11.3 N2 不变量冲突），新增 `input_raw` 承载原文<br>· **M6** §11.2 第 4 步两张表按作用域改名 `SENTENCE_TRAILING_STRIP` / `URL_BODY_KEEP`，`?` 的两种位置各自明确，矛盾消除<br>· **M7** §3.3 写死 `retryable` 语义（"重新跑整个事务能否成功"，非"重放本请求"）；下载阶段 **403/410 一律归 `URL_EXPIRED` + `retryable:true`**，与解析阶段的 `PRIVATE` 划清界限<br>· **L2** §3.4.1 跳过判据改为结构性 `statusCode==326 && p 非空`，`msg` 降为佐证，附本地化负例<br>· **M1** §11.2 第 1 步 `&nbsp;` 族改为约束**可观测结果**（非可打印 ASCII），不再写死不可观测的中间码位<br>· **P05** 裁决保持 `null`，写入"已知限制 #3"并配语料 `38`<br>· **H2** 新增 §6.4.1：非 P1 平台必须**先试 P2**，附理由与 t15 过渡状态登记 |

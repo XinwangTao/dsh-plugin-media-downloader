@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://shortvideo-downloader.local/contracts/resolve-error.schema.json",
+  "title": "ResolveError v1",
+  "description": "The failure envelope. resolve() ALWAYS returns one of {ResolveResult, ResolveError} - it never throws an untyped error and never exits non-zero for a contract-level failure. Both implementations must be able to produce every code in the enum from the same input.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "ok",
+    "source_url",
+    "error",
+    "attempts",
+    "failed_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "resolve-error/v1"
+    },
+    "ok": {
+      "const": false
+    },
+    "source_url": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "description": "The link that was actually resolved (extracted from a share blob when the user pasted one, see CONTRACT.md §11)."
+    },
+    "failure_stage": {
+      "description": "Which of the five pipeline stages failed. resolve = link -> metadata; download = GET of an asset; verify = magic/probe check; write = filesystem; present = UI.",
+      "enum": [
+        "resolve",
+        "download",
+        "verify",
+        "write",
+        "present"
+      ]
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "code",
+        "message",
+        "retryable"
+      ],
+      "properties": {
+        "code": {
+          "description": "INVALID_URL = not a supported/parsable link. NOT_FOUND = content missing; upstream cannot distinguish deleted from private, so this code also covers private (see hint). PRIVATE = an explicit upstream permission signal (login wall / statusCode 403). NETWORK_UNREACHABLE = transport failure at this hop. RATE_LIMITED = 429 or provider throttle. EXTRACTION_FAILED = upstream answered but the page/anchor shape was unrecognised. URL_EXPIRED = a signed URL was used at/after exp.",
+          "enum": [
+            "INVALID_URL",
+            "NOT_FOUND",
+            "PRIVATE",
+            "NETWORK_UNREACHABLE",
+            "RATE_LIMITED",
+            "EXTRACTION_FAILED",
+            "URL_EXPIRED"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "retryable": {
+          "description": "INVALID_URL / NOT_FOUND / PRIVATE => false (retrying is pointless). NETWORK_UNREACHABLE / RATE_LIMITED / EXTRACTION_FAILED => true (retry, with backoff, possibly another provider). URL_EXPIRED => true, but the only valid action is to RE-RESOLVE; retrying the dead URL is a contract violation.",
+          "type": "boolean"
+        },
+        "hint": {
+          "description": "Machine-readable nuance that the coarse code cannot carry, e.g. 'private_or_deleted' for upstream statusCode 404 whose message says 'Maybe the video is private or blocked'.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "details": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "attempts": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "$ref": "resolve-result.schema.json#/$defs/ProviderAttempt"
+      }
+    },
+    "failed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "input_raw": {
+      "description": "The user's raw paste, untouched. Present when a share blob was normalised, so the error can echo what the user actually pasted.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 8192
+    }
+  },
+  "additionalProperties": true
+}

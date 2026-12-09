@@ -1,0 +1,30 @@
+{
+  "kind": "raw_snapshot",
+  "snapshot_version": "raw-snapshot/v1",
+  "case_id": "neg_invalid_xdown",
+  "case_kind": "negative",
+  "platform": null,
+  "expect_error": "INVALID_URL",
+  "request": {
+    "url": "this is not a url",
+    "transport": "POST https://xdown.app/api/ajaxSearch",
+    "headers_required": [
+      "User-Agent",
+      "X-Requested-With: XMLHttpRequest",
+      "Referer",
+      "Origin",
+      "Content-Type"
+    ]
+  },
+  "captured_at": "2026-12-09T04:07:48.294Z",
+  "rate_limit_ms": 1100,
+  "note": "non-URL text -> statusCode 326",
+  "http_status": 200,
+  "content_type": "application/json; charset=utf-8",
+  "latency_ms": 945,
+  "upstream_json": {
+    "status": "ok",
+    "statusCode": 326,
+    "msg": "Invalid link. Enter the Twitter url and try again!"
+  }
+}

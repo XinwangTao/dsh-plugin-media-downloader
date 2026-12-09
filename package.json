@@ -1,0 +1,79 @@
+{
+  "name": "@xinwangtao/dsh-plugin-media-downloader",
+  "version": "1.0.0",
+  "description": "DeepSeek Harness plugin: resolve a public short-video link and download it in one transaction. Provider chain (site API -> local yt-dlp -> native page scrape), Range-resumable transfer, magic-number verification, atomic landing.",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@10.33.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "bin",
+    "locale/*.json",
+    "docs",
+    "contracts",
+    "tools",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "bin": {
+    "media-dl": "./bin/media-dl.mjs"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run && node tests/run-tests.mjs && node tests/hardening-tests.mjs && node tests/plugin-load.mjs",
+    "test:unit": "vitest run",
+    "test:engine": "node tests/run-tests.mjs",
+    "test:hardening": "node tests/hardening-tests.mjs",
+    "test:load": "node tests/plugin-load.mjs",
+    "test:streaming": "node tests/streaming-evidence.mjs",
+    "crosscheck": "node tools/crosscheck-input.mjs",
+    "check:jwt": "node tools/check-fixture-jwts.mjs",
+    "validate:probe": "node tools/probe/validate.mjs --no-log",
+    "verify": "pnpm build && pnpm test && pnpm crosscheck && pnpm check:jwt && pnpm validate:probe",
+    "example": "node examples/offline-resolve.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "media-downloader",
+    "video-downloader",
+    "douyin",
+    "tiktok",
+    "twitter",
+    "x",
+    "yt-dlp"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/XinwangTao/dsh-plugin-media-downloader.git"
+  },
+  "bugs": {
+    "url": "https://github.com/XinwangTao/dsh-plugin-media-downloader/issues"
+  },
+  "homepage": "https://github.com/XinwangTao/dsh-plugin-media-downloader#readme",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

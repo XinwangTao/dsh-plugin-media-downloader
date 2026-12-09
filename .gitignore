@@ -1,0 +1,34 @@
+# dependencies
+node_modules/
+
+# build / tooling output
+dist/
+coverage/
+.vitest/
+*.tsbuildinfo
+
+# downloads and partial transfers
+dl/
+out/
+*.part
+*.part.*
+*.tmp
+
+# logs and local env
+*.log
+.env
+.env.*
+!.env.example
+
+# keys and signing material
+keystore/
+*.jks
+*.keystore
+*.p12
+*.pem
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,16 @@
+# Normalise line endings in the repository, not in each contributor's ~/.gitconfig:
+# a Windows checkout and a Linux CI runner must produce byte-identical text files.
+# Measured: with these rules + core.autocrlf=true a fresh clone is pure LF;
+# without them the same clone is CRLF. See CONTRIBUTING.md § Line endings.
+* text=auto eol=lf
+fixtures/** text eol=lf
+contracts/** text eol=lf
+*.json text eol=lf
+
+# Real binary payloads.
+*.mp4 binary
+*.png binary
+*.jpg binary
+*.webp binary
+*.tgz binary
+*.zip binary

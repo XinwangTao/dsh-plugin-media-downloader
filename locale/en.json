@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Media downloader",
+    "description": "Resolve a public X/Twitter, Douyin or TikTok link and download the media in one transaction. Providers run as a chain (site API, then local yt-dlp, then the public page), the signed URL is used immediately because it expires in about an hour, and every file is magic-number verified and container-probed before it is renamed into place."
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "_comment": "SHAPE-ONLY yt-dlp -J dump for a site that only offers separate video and audio streams (the YouTube normal case). Hand-written from the documented field set; not captured output. See README.md in this directory.",
+  "id": "dQw4w9WgXcQ",
+  "title": "shape-only merge sample",
+  "uploader": "demo-channel",
+  "duration": 212.0,
+  "thumbnail": "https://i.ytimg.example.invalid/hq.jpg",
+  "formats": [
+    {
+      "format_id": "137",
+      "ext": "mp4",
+      "width": 1920,
+      "height": 1080,
+      "vcodec": "avc1.640028",
+      "acodec": "none",
+      "protocol": "https",
+      "url": "https://r1.example.invalid/videoplayback?itag=137&expire=1796800000",
+      "http_headers": { "User-Agent": "Mozilla/5.0 (shape-only)" }
+    },
+    {
+      "format_id": "136",
+      "ext": "mp4",
+      "width": 1280,
+      "height": 720,
+      "vcodec": "avc1.4d401f",
+      "acodec": "none",
+      "protocol": "https",
+      "url": "https://r1.example.invalid/videoplayback?itag=136&expire=1796800000"
+    },
+    {
+      "format_id": "140",
+      "ext": "m4a",
+      "vcodec": "none",
+      "acodec": "mp4a.40.2",
+      "abr": 128,
+      "protocol": "https",
+      "url": "https://r1.example.invalid/videoplayback?itag=140&expire=1796800000"
+    },
+    {
+      "format_id": "18",
+      "ext": "mp4",
+      "width": 640,
+      "height": 360,
+      "vcodec": "avc1.42001E",
+      "acodec": "mp4a.40.2",
+      "protocol": "https",
+      "url": "https://r1.example.invalid/videoplayback?itag=18&expire=1796800000"
+    }
+  ]
+}

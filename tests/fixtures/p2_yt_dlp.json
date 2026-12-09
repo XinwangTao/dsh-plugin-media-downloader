@@ -1,0 +1,55 @@
+{
+  "_comment": "SHAPE-ONLY yt-dlp -J dump, hand-written from the documented field set. Not captured output; see README.md in this directory.",
+  "id": "7351234567890123456",
+  "title": "shape-only sample",
+  "uploader": "demo-uploader",
+  "duration": 30.0,
+  "thumbnail": "https://pbs.example.invalid/thumb.jpg",
+  "formats": [
+    {
+      "format_id": "h264-720",
+      "ext": "mp4",
+      "width": 720,
+      "height": 1280,
+      "vcodec": "h264",
+      "acodec": "aac",
+      "protocol": "https",
+      "url": "https://cdn.example.invalid/vid/720x1280/clip.mp4?tag=1",
+      "filesize": 2532434,
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (shape-only)",
+        "Referer": "https://www.example.invalid/"
+      }
+    },
+    {
+      "format_id": "h264-576-hd",
+      "ext": "mp4",
+      "width": 576,
+      "height": 1024,
+      "vcodec": "h264",
+      "acodec": "aac",
+      "protocol": "https",
+      "url": "https://cdn.example.invalid/vid/576x1024/clip-hd.mp4?tag=1",
+      "filesize": 2123729,
+      "http_headers": { "User-Agent": "Mozilla/5.0 (shape-only)" }
+    },
+    {
+      "format_id": "audio-m4a",
+      "ext": "m4a",
+      "vcodec": "none",
+      "acodec": "aac",
+      "protocol": "https",
+      "url": "https://cdn.example.invalid/audio/clip.m4a?tag=1"
+    },
+    {
+      "format_id": "hls-1080",
+      "ext": "mp4",
+      "width": 1920,
+      "height": 1080,
+      "vcodec": "h264",
+      "acodec": "aac",
+      "protocol": "m3u8_native",
+      "url": "https://cdn.example.invalid/hls/index.m3u8"
+    }
+  ]
+}
