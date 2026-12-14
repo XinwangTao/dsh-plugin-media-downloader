@@ -85,10 +85,6 @@ function tmpdir(tag) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `media-dl-${tag}-`));
 }
 
-// A short, synthetic h264 file (generated locally with ffmpeg from lavfi
-// sources), not captured media: this repository distributes no media bytes, and
-// the transfer tests only need a real container so the magic check has something
-// to recognise. See fixtures/media/README.md.
 const MP4 = fs.readFileSync(path.join(FIXTURES_DIR, 'media', 'sample.mp4'));
 
 /** Local HTTP server with the failure shapes the engine must survive. */
@@ -148,10 +144,6 @@ function startServer() {
       const count = stats.requests.filter((entry) => entry.path === '/trunc').length;
       if (count === 1) {
         res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': MP4.length });
-        // Truncate at half the real length, not a hardcoded byte count: the
-        // synthetic fixture is smaller than the captured media this test was
-        // written against, so a fixed 400000 sent the whole body and the resume
-        // path was never exercised (the test failed on "must carry a Range").
         res.write(MP4.subarray(0, Math.floor(MP4.length / 2)));
         setTimeout(() => res.destroy(), 20);
         return undefined;

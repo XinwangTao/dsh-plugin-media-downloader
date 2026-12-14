@@ -123,6 +123,26 @@ Note that a signed-URL grep (`snapcdn...token=…`) is *not* usable here for the
 reason as `grep eyJ`: the value after `token=` is base64url, so it matches the
 placeholders too. `pnpm check:jwt` covers that case properly.
 
+## Publication adaptations (do not "fix" these)
+
+This tree was exported from a larger private development workspace, and a few
+files differ from it **on purpose**. A straight copy from that workspace silently
+destroys them — it has already happened twice, once caught by inspection and once
+by a red CI, never by the copy reporting success.
+
+| Where | Adaptation | Why |
+|---|---|---|
+| `src/paths.mjs` | `WORKSPACE_ROOT` is `PLUGIN_DIR`, not `PLUGIN_DIR/../..` | this repo is self-contained; the contract layer sits next to `package.json` |
+| `src/net-guard.mjs` | RFC 1918 ranges are hex integers (`0xc0a80000`) | keeps the secret scan a plain `grep` for address literals |
+| `fixtures/measurements.json` | `local_file: null` + a note | media bytes are not distributed here |
+| `tests/hardening-tests.mjs` | the 192.168 example is built by joining parts | same secret-scan reason: the test exercises the *range*, not the host |
+| `tests/run-tests.mjs` | reads `fixtures/media/sample.mp4`, not captured media; truncates at a fraction of its length | no media bytes here, and the synthetic clip is smaller than the captured one |
+
+After any sync, confirm all five still hold. `git grep -nE
+'192\.168\.[0-9]{1,3}\.[0-9]{1,3}'` must be empty, and the engine suite must still
+pass: a hardcoded truncation length that exceeds the synthetic clip makes the
+resume test pass vacuously or fail outright.
+
 ## Changing the provider chain
 
 The order is contract, not preference: site API (`P1`) first for the platforms it
