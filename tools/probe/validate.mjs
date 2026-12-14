@@ -444,22 +444,70 @@ for (const file of files) {
     const msgs = checkSnapshot(doc, rel);
     record(rel, 'snapshot', msgs.length === 0, msgs);
 
-    // §3.4.1 / L2：「不支持的平台」判据必须是结构性的（statusCode==326 && p 非空），
-    // 不得依赖 msg 的散文。带 expect_outcome:"skipped" 的快照就是为此存在——
-    // 它们的 msg 是本地化的，p 不是。
-    if (doc.expect_outcome === 'skipped') {
+    // §3.4.1 判据：326 的归属由「输入 host 是否在 provider 覆盖内」决定（§6.4.2），
+    // **不看 p，也不看 msg**。带 expect_outcome 的 raw 快照就是这个判据的语料。
+    const caseUrl = doc.request?.url;
+    const transport = String(doc.request?.transport ?? '');
+    const providerId = transport.includes('xdown') ? 'xdown.api/ajaxSearch'
+      : transport.includes('tikvideo') ? 'tikvideo.api/ajaxSearch' : null;
+    if (doc.expect_outcome && caseUrl && providerId) {
       const body = doc.upstream_json || {};
-      const skipped = isUnsupportedPlatform(body);
+      const skipped = isUnsupportedPlatform(body, { providerId, sourceUrl: caseUrl });
       const msgs2 = [];
-      if (!skipped) {
+      const wantSkipped = doc.expect_outcome === 'skipped';
+      if (skipped !== wantSkipped) {
         msgs2.push(
-          `expected outcome "skipped" but isUnsupportedPlatform()=false (statusCode=${body.statusCode}, p=${JSON.stringify(body.p)}) — the criterion is reading prose instead of structure`,
+          `expected outcome ${JSON.stringify(doc.expect_outcome)} but isUnsupportedPlatform()=${skipped} `
+          + `(url=${caseUrl}, provider=${providerId}, statusCode=${body.statusCode}, p=${JSON.stringify(body.p ?? null)}). `
+          + 'The rule is host-coverage based: 326 + host NOT covered ⇒ skipped; 326 + host covered ⇒ INVALID_URL.',
         );
       }
-      // 注意：fromUpstreamBody() 对 326 恒映射 INVALID_URL 是**设计如此**——
-      // 「不归我管」的跳过判定发生在它之前（resolveLive 先调 isUnsupportedPlatform）。
-      // 所以这里不再断言两者互斥，那会把一个恒等映射误判成 bug。
+      // 反证：判定结果不得因 p / msg 而改变。把两者都抹掉再判一次。
+      const noExtras = { statusCode: body.statusCode };
+      if (isUnsupportedPlatform(noExtras, { providerId, sourceUrl: caseUrl }) !== skipped) {
+        msgs2.push('classification changed when p/msg were removed — the criterion is still reading them');
+      }
       record(rel, 'unsupported-platform', msgs2.length === 0, msgs2);
+    }
+
+    // ── replay 路径断言（t31）───────────────────────────────────────────────
+    //
+    // 上面两条检查都是**直接调 isUnsupportedPlatform**，从不经过 resolveFromSnapshot。
+    // 于是曾出现：live 路径已按新契约判 skipped，而 --replay 仍把 326 判成
+    // INVALID_URL，292 条全绿却有一条真实路径是错的。
+    //
+    // 这条检查是**真的回放快照**，让 live 与 replay 走同一套判据：
+    //   1. 回放实际使用的判定结果必须与语料声明的 expect_outcome 一致；
+    //   2. 回放的 outcome 必须与 live 判据（isUnsupportedPlatform）推导出的 outcome 一致。
+    // 只要有人把 replay 路径的 326 判定改回去，第 2 条立刻变红。
+    if (doc.expect_outcome && caseUrl) {
+      const replayMsgs = [];
+      let replayed = null;
+      try {
+        replayed = resolveFromSnapshot(rel, {});
+      } catch (err) {
+        replayMsgs.push(`replay threw: ${err.message}`);
+      }
+      if (replayed) {
+        const skippedAttempt = (replayed.attempts || []).some((a) => a.outcome === 'skipped');
+        const got = replayed.ok ? 'ok' : skippedAttempt ? 'skipped' : replayed.error?.code;
+        if (got !== doc.expect_outcome) {
+          replayMsgs.push(
+            `replay outcome ${JSON.stringify(got)} != declared expect_outcome ${JSON.stringify(doc.expect_outcome)} `
+            + `(replay_of=${rel}). The snapshot's own declaration and the replay path disagree.`,
+          );
+        }
+        // 跨路径一致性：replay 的结论必须与 live 判据推导的结论同源。
+        const body2 = doc.upstream_json || {};
+        const liveSkipped = isUnsupportedPlatform(body2, { providerId, sourceUrl: caseUrl });
+        if (liveSkipped !== skippedAttempt) {
+          replayMsgs.push(
+            `cross-path mismatch: live criterion says skipped=${liveSkipped} but replay recorded `
+            + `skipped=${skippedAttempt}. Both paths must use CONTRACT.md §3.4.1 identically.`,
+          );
+        }
+      }
+      record(rel, 'replay-outcome', replayMsgs.length === 0, replayMsgs);
     }
     continue;
   }
@@ -493,7 +541,52 @@ for (const file of files) {
   const invariantErrors = (kind === 'result' ? checkResult(doc, { requireSnapshotRef: isFixture }) : checkError(doc)).map(
     (e) => `${e.path}: ${e.message}`,
   );
+
   record(rel, 'invariants', invariantErrors.length === 0, invariantErrors);
+
+  // ---- 派生快照 ↔ 上游快照 一致性（t31）-------------------------------------
+  //
+  // `fixtures/negative/*.json` 是**手写的期望输出**，其 `details.replay_of` 指向
+  // 一条 raw 快照。此前两者的一致性**只靠人记得同步**：改了 raw 快照的期望，
+  // 派生文件不会跟着变，也没有任何检查会发现。
+  //
+  // 真实案例：neg_001_invalid_url 曾指向 neg_invalid_xdown（"this is not a url"）。
+  // 那条快照在 §3.4.1 下判 skipped，派生文件却仍声明 INVALID_URL —— 两者矛盾
+  // 却一直是绿的，因为没有任何检查把它们放在一起比。
+  //
+  // 这里把「记得同步」变成「必须同步」：真的回放那条快照，逐字段比对。
+  if (kind === 'error' && isFixture) {
+    const ref = doc.error?.details?.replay_of;
+    if (ref && typeof ref === 'string' && ref.startsWith('fixtures/')) {
+      const dmsgs = [];
+      let actual = null;
+      try {
+        actual = resolveFromSnapshot(ref, {});
+      } catch (err) {
+        dmsgs.push(`cannot replay ${ref}: ${err.message}`);
+      }
+      if (actual) {
+        const fields = [
+          ['ok', actual.ok, doc.ok],
+          ['source_url', actual.source_url, doc.source_url],
+          ['error.code', actual.error?.code, doc.error?.code],
+          ['error.retryable', actual.error?.retryable, doc.error?.retryable],
+          ['error.hint', actual.error?.hint, doc.error?.hint],
+          ['attempts[0].outcome', actual.attempts?.[0]?.outcome, doc.attempts?.[0]?.outcome],
+          ['attempts[0].error_code', actual.attempts?.[0]?.error_code, doc.attempts?.[0]?.error_code],
+        ];
+        for (const [name, got, want] of fields) {
+          if (JSON.stringify(got) !== JSON.stringify(want)) {
+            dmsgs.push(
+              `${name}: declared ${JSON.stringify(want)} but replaying ${ref} yields ${JSON.stringify(got)}. `
+              + 'The derived fixture and the snapshot it claims to replay disagree.',
+            );
+          }
+        }
+      }
+      record(rel, 'derived-consistency', dmsgs.length === 0, dmsgs);
+    }
+  }
 }
 
 // ---- 3: replay parity ------------------------------------------------------
@@ -637,6 +730,219 @@ if (!only('--no-selfcheck')) {
   if (env && env.error?.code !== 'INVALID_URL') msgs.push(`expected INVALID_URL, got ${env?.error?.code}`);
   if (after !== before) msgs.push(`preflight spent ${after - before} request(s); it must spend 0`);
   record('selfcheck:preflight-invalid', 'selfcheck', msgs.length === 0, msgs);
+
+// ---- §3.4.1.1 「无 host」边界（t32）----------------------------------------
+//
+// 这一段的来历：输入解析不出 host 时，Node 判 326 为 skipped，而 Kotlin 判 INVALID_URL。
+// 两边都"按自己理解的契约"实现 —— 因为**契约没写这个边界**。这是契约空白，不是实现分歧。
+//
+// 语料层抓不到它，因为 neg_invalid_xdown.json 当时没有 expect_outcome，
+// replay-outcome 检查直接跳过 —— 295 条全绿而结论是错的。
+// 所以这里同时做两件事：①钉死边界的判定表；②强制 326 快照必须声明期望。
+{
+  const msgs = [];
+  const b = { statusCode: 326 };
+  const PID = 'xdown.api/ajaxSearch';
+  const table = [
+    // [输入, 期望 skipped?, 说明]
+    ['this is not a url', true, '无 host：无覆盖证据 ⇒ 不得伪造终止性错误'],
+    ['', true, '空串：同上'],
+    ['   ', true, '纯空白：同上'],
+    ['https://', true, '只有 scheme：同上（此形态在 live 里被 preflight 拦下）'],
+    ['https://unknown-site.com/video', true, '有 host 但认不出 ⇒ 必须继续升级'],
+    ['https://youtube.com/shorts/abc', true, '有 host 但不覆盖'],
+    ['https://x.com/foo', false, '有 host 且覆盖，但畸形'],
+  ];
+  for (const [url, want, why] of table) {
+    const got = isUnsupportedPlatform(b, { providerId: PID, sourceUrl: url });
+    if (got !== want) {
+      msgs.push(
+        `${JSON.stringify(url)}: expected skipped=${want} but got ${got} (${why}). `
+        + '§3.4.1.1: no host and unknown host BOTH stay skipped; only a covered host may '
+        + 'justify a terminal INVALID_URL.',
+      );
+    }
+  }
+  // 反证：把无 host 分支改成 return false 会让头四条立刻变红 —— 这就是这条断言存在的意义。
+  // 也顺带钉住「无 host」与「unknown 平台」同结论（skipped）但理由不同（见 §3.4.1.1）。
+  record('§3.4.1.1:no-host-boundary', 'no-host-boundary', msgs.length === 0, msgs);
+}
+
+// ---- 凡 326 快照必须声明 expect_outcome（t32）-------------------------------
+//
+// 这堵的是「门禁只校验已经声明期望的语料」这个洞：
+// 一条快照漏写 expect_outcome，replay-outcome 就直接跳过它，看起来全绿。
+// neg_invalid_xdown.json 就是这么藏了两天的。
+{
+  const msgs = [];
+  let checked = 0;
+  for (const file of files) {
+    const rel = path.relative(ROOT, file).replaceAll('\\', '/');
+    if (!rel.startsWith('fixtures/') || !rel.endsWith('.json')) continue;
+    let doc;
+    try { doc = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
+    const st = doc?.upstream_json?.statusCode;
+    if (Number(st) !== 326) continue;
+    checked++;
+    if (!Object.prototype.hasOwnProperty.call(doc, 'expect_outcome')) {
+      msgs.push(
+        `${rel}: carries statusCode 326 but declares no expect_outcome. `
+        + 'Without a declaration the replay-outcome check silently skips it, so a wrong '
+        + 'classification stays green forever. Declare "skipped" or "INVALID_URL".',
+      );
+    }
+  }
+  record(`§3.4.1:all-326-declare-outcome (${checked} snapshot(s))`, 'declare-outcome', msgs.length === 0, msgs);
+
+// ---- 无 host 的快照必须标 reachability（t32 附加）---------------------------
+//
+// 防一次可预见的误读：看到 neg_invalid_xdown.json 写着「326 → skipped」，
+// 就推断「用户粘垃圾文本会得到 skipped」—— 实际得到的是 preflight 的 INVALID_URL（0 请求）。
+// 两张码不同、层次不同，唯一相同的是输入字符串。
+//
+// 与 declare-outcome 同一手法：让「该标而没标」本身成为失败。
+{
+  const msgs = [];
+  let checked = 0;
+  for (const file of files) {
+    const rel = path.relative(ROOT, file).replaceAll('\\', '/');
+    if (!rel.startsWith('fixtures/') || !rel.endsWith('.json')) continue;
+    let doc;
+    try { doc = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
+    if (Number(doc?.upstream_json?.statusCode) !== 326) continue;
+    const u = doc?.request?.url;
+    let host = null;
+    try { host = new URL(String(u)).host || null; } catch { host = null; }
+    if (host) continue; // 有 host：普通用例，不强制标记
+    checked++;
+    if (doc.reachability !== 'replay-only') {
+      msgs.push(
+        `${rel}: 326 with a host-less request.url (${JSON.stringify(u)}) but reachability=`
+        + `${JSON.stringify(doc.reachability ?? null)}. Such a snapshot can never be produced by the `
+        + 'live path (extractFirstUrl rejects host-less input), so it must be marked '
+        + '"reachability": "replay-only" — otherwise readers will mistake it for a user-visible outcome.',
+      );
+    }
+  }
+  record(`§3.4.1.1:host-less-326-marked (${checked} snapshot(s))`, 'replay-only-marker', msgs.length === 0, msgs);
+
+// ---- §5.4 group / role（t36）-----------------------------------------------
+//
+// 这堵的是「多资源分支从无覆盖」：在补语料之前，fixtures 里没有一条多资源用例，
+// 图集/多视频分支是死代码。本检查对所有 positive fixture 跑，synthetic 也算数
+// （它正是为了让该分支被执行而存在的）。
+{
+  const msgs = [];
+  const seen = [];
+  for (const file of files) {
+    const rel = path.relative(ROOT, file).replaceAll('\\', '/');
+    if (!rel.startsWith('fixtures/')) continue;
+    let doc;
+    try { doc = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
+    if (doc?.ok !== true || !Array.isArray(doc.assets)) continue;
+    seen.push(rel);
+    const tag = rel;
+
+    const groups = new Map();
+    for (const [i, a] of doc.assets.entries()) {
+      const g = a.group ?? 0;
+      const role = a.role ?? 'main';
+      if (!Number.isInteger(g) || g < 0) {
+        msgs.push(`${tag}: assets[${i}].group must be an integer >= 0, got ${JSON.stringify(a.group)}`);
+      }
+      if (role !== 'main' && role !== 'cover') {
+        msgs.push(`${tag}: assets[${i}].role must be "main" | "cover", got ${JSON.stringify(a.role)}`);
+      }
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push({ i, a, role });
+    }
+
+    // (1) 每个 group 至少有一个可下载的主体（只有封面的组没有意义）
+    for (const [g, list] of groups) {
+      if (!list.some((x) => x.role === 'main')) {
+        msgs.push(`${tag}: group ${g} has no role="main" asset — a group of only covers is not a resource`);
+      }
+    }
+
+    // (2) group 编号必须从 0 连续；UI 要按 N 个资源渲染，空洞会让它显示不存在的资源
+    const keys = [...groups.keys()].sort((x, y) => x - y);
+    keys.forEach((g, idx) => {
+      if (g !== idx) msgs.push(`${tag}: group ids must be contiguous from 0; found ${JSON.stringify(keys)}`);
+    });
+
+    // (3) 同组内「档位」不得重复。
+    //     判据用 (quality, ext) 而不是 quality 单独：音频档位 quality 恒为 null
+    //     （not_applicable），若站点同时提供 mp3 与 m4a，只用 quality 会误判成重复档位。
+    for (const [g, list] of groups) {
+      const seenKey = new Map();
+      for (const { i, a, role } of list) {
+        if (role !== 'main') continue;
+        const k = `${a.quality ?? 'null'}|${a.ext}`;
+        if (seenKey.has(k)) {
+          msgs.push(
+            `${tag}: group ${g} has two role="main" assets with the same (quality, ext) = ${k} `
+            + `(assets[${seenKey.get(k)}] and assets[${i}]). Same group means "mutually exclusive renditions", `
+            + 'so two identical renditions mean they are actually different resources and need different groups.',
+          );
+        } else seenKey.set(k, i);
+      }
+    }
+
+    // (4) 封面（双向），带「非画面主体」前提 —— 这是真实图集抓取暴露的缺陷修正。
+    //
+    // 纯图集没有视频缩略图，cover 取的是页面第一个 <img>，也就是第 1 张内容图本身。
+    // 若照「与 cover 同源 ⇒ cover」一刀切，第 1 张图会被移出下载列表：
+    // 用户本来「只能下第 1 张」，修复后变成「只能下第 2 张，第 1 张消失」—— 更糟。
+    // 所以 role=cover 只在**该 group 内存在非画面主体**时才合法。
+    const coverSrc = typeof doc.cover === 'string' ? doc.cover : null;
+    const NON_PICTURE = new Set(['mp4', 'webm', 'm4a', 'mp3']);
+    for (const [i, a] of doc.assets.entries()) {
+      if ((a.role ?? 'main') !== 'cover') continue;
+      if (!coverSrc) {
+        msgs.push(`${tag}: assets[${i}] is role="cover" but the result has no cover field to point at`);
+        continue;
+      }
+      if (a.source_url !== coverSrc) {
+        msgs.push(
+          `${tag}: assets[${i}] is role="cover" but its source_url differs from the cover field. `
+          + '§5.4.2: role=cover is defined by byte-identical source_url, never by label.',
+        );
+      }
+      const g = a.group ?? 0;
+      const siblings = doc.assets.filter((x) => (x.group ?? 0) === g);
+      if (!siblings.some((x) => NON_PICTURE.has(x.ext))) {
+        msgs.push(
+          `${tag}: assets[${i}] is role="cover" but its group ${g} has no non-picture asset (video/audio). `
+          + '§5.4.2: in a picture-only group the "cover" IS the first content image, so marking it '
+          + 'role="cover" removes it from the download list and the user gets one image fewer. '
+          + 'Keep it role="main".',
+        );
+      }
+    }
+    if (coverSrc) {
+      // 反向：cover 同源项必须标 cover，**但仅当该组确有非画面主体**（纯图集时它本就是内容）。
+      const matches = doc.assets.filter((a) => a.source_url === coverSrc);
+      for (const a of matches) {
+        const g = a.group ?? 0;
+        const siblings = doc.assets.filter((x) => (x.group ?? 0) === g);
+        const groupHasSubject = siblings.some((x) => NON_PICTURE.has(x.ext));
+        if (groupHasSubject && (a.role ?? 'main') !== 'cover') {
+          msgs.push(
+            `${tag}: assets entry ${JSON.stringify(a.label)} has source_url identical to the cover field, `
+            + `and its group ${g} contains a video/audio asset, but role="main" — the thumbnail is being `
+            + 'offered as a download rendition. §5.4.2: mark it role="cover".',
+          );
+        }
+      }
+    }
+  }
+  record(`§5.4:group-role (${seen.length} positive fixture(s))`, 'asset-grouping', msgs.length === 0, msgs);
+}
+
+}
+
+}
+
 }
 
 // ---- report ----------------------------------------------------------------

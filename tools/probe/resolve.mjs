@@ -263,12 +263,17 @@ async function resolveLive(url, opts) {
           ? null
           : persistSnapshot({ provider: p, url, body, text: r.text, capturedAt: new Date().toISOString() });
 
-      if (isUnsupportedPlatform(body)) {
+      // CONTRACT.md §3.4.1: 326 means "this provider cannot handle the link".
+      // Whether that is "wrong site" or "my site but malformed" is decided by the
+      // input host vs the provider's declared coverage (§6.4.2) — never by `p`.
+      if (isUnsupportedPlatform(body, { providerId: p.id, sourceUrl: url })) {
         // "wrong provider", not "bad link": record a skip and keep escalating.
+        const pNote = typeof body.p === 'string' && body.p ? `, p="${body.p}"` : '';
+        const msgNote = typeof body.msg === 'string' && body.msg ? `, msg="${body.msg.replace(/<[^>]+>/g, '').slice(0, 80)}"` : '';
         attempts.push({
           provider: p.id, host: p.host, endpoint: p.endpoint, outcome: 'skipped',
           error_code: null, elapsed_ms: Date.now() - started, snapshot_ref: snapshotRef,
-          note: `provider does not handle platform "${body.p}" (answered 326 with a pointer to a sibling site)`,
+          note: `does not cover platform "${detectPlatform(url)}" (answered 326)${pNote}${msgNote}`,
         });
         continue;
       }
@@ -394,6 +399,42 @@ export function resolveFromSnapshot(snapshotPath, opts) {
   }
 
   const body = snap.upstream_json ?? {};
+
+  // CONTRACT.md §3.4.1 —— 与 live 路径（上方 `isUnsupportedPlatform(body, {…})`）**必须一致**。
+  //
+  // 历史上这里缺了这一段：replay 直接把 326 交给 fromUpstreamBody() 映射成
+  // INVALID_URL（终止性），于是 `--replay` 复放 326 快照得到的是修复前的结论，
+  // 与语料自己声明的 `expect_outcome: "skipped"` 自相矛盾。
+  //
+  // 修复的关键不在这一行，而在门禁：原先 validate.mjs 是**直接调**
+  // isUnsupportedPlatform 去验 expect_outcome 的，从不经过本函数，所以
+  // 292 条全绿而这条路径仍然错。现在 validate.mjs 会真的回放快照（见
+  // 'replay-outcome' 检查），live 与 replay 用同一套判据。
+  if (isUnsupportedPlatform(body, { providerId, sourceUrl })) {
+    const pNote = typeof body.p === 'string' && body.p ? `, p="${body.p}"` : '';
+    const msgNote = typeof body.msg === 'string' && body.msg
+      ? `, msg="${body.msg.replace(/<[^>]+>/g, '').slice(0, 80)}"`
+      : '';
+    return buildError({
+      sourceUrl,
+      // 整条链在 replay 里只有这一跳，它 skipped ⇒ 没有 provider 能处理 ⇒
+      // 与 live 走完链条后的结论同一形态：非终止性失败，允许重试/换链。
+      code: 'EXTRACTION_FAILED',
+      message: `replayed snapshot shows the provider does not cover platform "${platform}" (answered 326)`,
+      hint: 'no_provider_covered',
+      details: {
+        replay_of: rel,
+        upstream_status_code: body.statusCode ?? null,
+        outcome: 'skipped',
+        p: body.p ?? null,
+      },
+      attempts: [{
+        ...attemptBase, outcome: 'skipped', error_code: null, elapsed_ms: null, snapshot_ref: rel,
+        note: `does not cover platform "${platform}" (answered 326)${pNote}${msgNote}`,
+      }],
+    });
+  }
+
   const upstreamError = fromUpstreamBody(body);
   if (upstreamError) {
     return buildError({

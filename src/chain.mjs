@@ -4,11 +4,12 @@
 //                           to work on this host; P2 is a fallback that, on this
 //                           PC's network, cannot reach those two sites anyway
 //                           (CONTRACT.md §8).
-//   anything else        →  P2 (yt-dlp) first, because both P1 sites answer 326
-//                           ("this link belongs to Twitter, use xdown.app") for
-//                           every host they do not cover. Asking them first costs
-//                           a request and produces a terminal INVALID_URL that
-//                           masks whatever actually happened.
+//   anything else        →  P2 (yt-dlp) first (CONTRACT.md §6.4.1): the two P1
+//                           sites only cover x/douyin/tiktok, so for every other
+//                           host they answer 326 "this link belongs to Twitter,
+//                           use xdown.app". Under §3.4.1 that is a skipped
+//                           outcome, not a verdict — but it is still a request
+//                           spent on a site that was never going to help.
 //
 // P1 is not reimplemented: `tools/probe/resolve.mjs` owns the xdown→tikvideo
 // order, the §3.4.1 "wrong site is a skip, not an invalid link" rule and the
@@ -335,8 +336,9 @@ export async function resolveChain(options = {}) {
   for (const stage of order) {
     if (stage === 'p1') {
       // For a non-P1 platform, P1 is a last resort: only worth asking when P2
-      // could not even run. If P2 gave a real answer (even a failure), asking a
-      // site that does not cover the host just manufactures a misleading 326.
+      // could not even run. If P2 gave a real answer (even a failure), a site
+      // that does not cover the host can only answer 326 — a skipped outcome
+      // under §3.4.1, so the only thing it adds is a request spent.
       if (!isP1Platform && !skipReasons.includes('p2_unavailable')) continue;
       const stepped = await attemptP1();
       if (stepped.ok) return { ok: true, result: stepped.result };

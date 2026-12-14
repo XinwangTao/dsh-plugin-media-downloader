@@ -14,6 +14,12 @@ out/
 *.part.*
 *.tmp
 
+# captured media: the probe downloads real payloads here, and this repository
+# distributes no media bytes (see fixtures/media/README.md). The one committed
+# sample is a locally generated synthetic file and is allow-listed explicitly.
+tools/probe/artifacts/media/
+!fixtures/media/sample.mp4
+
 # logs and local env
 *.log
 .env

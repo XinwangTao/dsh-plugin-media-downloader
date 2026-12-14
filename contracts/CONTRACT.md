@@ -126,7 +126,7 @@
 
 | code | 含义 | 典型来源 |
 |---|---|---|
-| `INVALID_URL` | 链接本身不合法/不受支持 | 上游 `statusCode: 326`；本地预检非 http(s) |
+| `INVALID_URL` | 链接本身不合法，或该 provider **就是**这个平台的负责方却不认它 | 上游 `statusCode: 326` **且 host 属于该 provider 的覆盖**（§3.4.1 / §6.4.2）；本地预检非 http(s) |
 | `NOT_FOUND` | 内容不存在 | 上游 `statusCode: 404` |
 | `PRIVATE` | 上游明确拒绝访问，且**换一次解析也不会好** | 解析阶段 `statusCode: 403`；登录墙；内容确属受限 |
 | `NETWORK_UNREACHABLE` | 某一跳传输失败 | DNS `ENOTFOUND`、TLS reset、超时 |
@@ -214,9 +214,7 @@ P1 xdown.api ──fail(EXTRACTION_FAILED / NETWORK_UNREACHABLE)──▶ P1 tik
 3. 每个 provider 最多尝试一次，**不自动重试**；重试由调用方按 §3.3 决定。
 4. `attempts` 必须完整记录降级过程，包括 `skipped` 的档位及跳过原因——否则事后无法解释「为什么没有 P2」。
 
-#### 3.4.1 「不支持的平台」≠「非法链接」（实测踩到过）
-
-`tikvideo.app` 收到 X 链接时返回：
+#### 3.4.1 「不支持的平台」≠「非法链接」（实测踩到过两次）
 
 ```json
 {"status":"ok","statusCode":326,"p":"twitter",
@@ -227,45 +225,165 @@ P1 xdown.api ──fail(EXTRACTION_FAILED / NETWORK_UNREACHABLE)──▶ P1 tik
 就会出现这种事故（实测复现过）：
 
 ```
-xdown.app   -> 404 NOT_FOUND          （真实原因：视频不存在/私密）
-tikvideo.app-> 326 "belongs to Twitter"
-最终返回     -> INVALID_URL           ← 错，把真实原因吃掉了
+xdown.app    -> 404 NOT_FOUND          （真实原因：视频不存在/私密）
+tikvideo.app -> 326 "belongs to Twitter"
+最终返回      -> INVALID_URL           ← 错，把真实原因吃掉了
 ```
 
-**判据（审查单 L2：不得依赖英文散文）**
+**判据（不解析 `msg`，也不用 `p`）**
 
-`skipped` 的充分条件是下面两条**同时**成立，二者都是结构性的、与语言无关：
+`statusCode == 326` 表示「**这个 provider 处理不了这个链接**」。但「处理不了」有两种可能，
+必须用**输入 URL 的 host 是否属于该 provider 的平台覆盖**来区分——这是唯一可靠的结构性依据
+（平台覆盖已在 §6.4 声明）：
 
 ```text
-statusCode == 326  且  typeof p == "string"  &&  p.length > 0
+statusCode == 326 时：
+  host 属于该 provider 的平台覆盖     → INVALID_URL（终止性）
+  host 不属于该 provider 的平台覆盖   → outcome: "skipped"，继续升级
 ```
 
-- `statusCode == 326` —— 数字，稳定。
-- `p` —— **机器可读的平台标识**（实测值：`"twitter"`），稳定。
+| 输入 | provider | 覆盖? | statusCode | 判定 | 依据 |
+|---|---|---|---|---|---|
+| `youtube.com/shorts/…` | xdown | 否 | 326 | **skipped** | 走错站 |
+| `vimeo.com/…` | tikvideo | 否 | 326 | **skipped** | 走错站 |
+| `x.com/0xKapri/status/…` | tikvideo | 否 | 326 | **skipped** | 走错站 |
+| `x.com/foo` | xdown | **是** | 326 | **INVALID_URL** | 本平台但畸形 |
 
-`msg` **不参与判定**，只作为佐证写进该次尝试的 `note`。理由：
+`p` **永不参与任何判定**。无论它存在、缺失还是取值离谱，一律只在该次尝试的 `note` 里
+原样记录。实测依据（2026-12-10，18 条，见
+`tools/probe/artifacts/baselines/statuscode-326-matrix.json`）：
+
+- **`p` 经常缺失**：youtube / vimeo 链接在**两个站点**上都返回 `326` 且**没有 `p` 字段**。
+  按旧判据（`326 且 p 非空`）这些会掉进 `INVALID_URL`（终止性），
+  **把整条 P2 路径断掉**（§6.4.1），用户看到「链接不合法」而链接其实是合法的。
+- **`p` 存在时也可能是错的**：Instagram 链接在两个站点上都返回 `p: "twitter"`——
+  而该链接不属于 Twitter。所以 `p` 既不能识别目标平台，也不能判断归属。
+- **`p` 不是「谁负责」的可靠信号**，只是站点自己的一句附注。
+
+`msg` 同样**不参与判定**，只进 `note`。理由（保留自审查单 L2）：
 
 1. 判据若依赖 `msg` 里的英文散文（例如匹配 `use .*downloader`），**站点一旦本地化就失效**——
-   同一个 `326` 会从 `skipped` 变成 `INVALID_URL`（终止性码），把整条 P2 路径断掉（§6.4.1）。
+   同一个 `326` 会从 `skipped` 变成 `INVALID_URL`，把整条 P2 路径断掉（§6.4.1）。
 2. 这是真实风险而非假设：审查过程最初就误判过一次"该模式永不命中"，因为看的是文案而非法结构。
-3. `msg` 是给人看的，`p` 是给机器看的。契约只能约束后者。
+3. `msg` 是给人看的。契约只能约束**数字 + 输入 host + 平台覆盖**这三样。
 
 **判定顺序**（写死，避免两侧各按各的理解）：
 
-1. 先看 `statusCode == 326 && p` 非空 → `outcome: "skipped"`（**不设 `lastError`**），继续升级；
-2. 否则再看 `statusCode` 其它错误码（326 无 `p`、404、403…）→ 按 §3.2 映射。
-   此时 326 映射为 `INVALID_URL`（终止性），因为"当前 provider 是该平台的负责方，但链接不合法"。
+1. `statusCode == 326` 且 host **不属于**该 provider 的覆盖 → `outcome: "skipped"`
+   （**不设 `lastError`**），继续升级；
+2. `statusCode == 326` 且 host **属于**该 provider 的覆盖 → `INVALID_URL`（终止性）：
+   "当前 provider 就是该平台的负责方，但它不认这个链接"；
+3. 其它 `statusCode`（404 / 403 / 429…）→ 按 §3.2 映射。
 
-> 边界情形：`326` 且 `p` 为空/缺失 → 按 `INVALID_URL` 处理。契约选择**保守**：
-> 没有平台标识就无法证明"不归我管"，此时不该让链条继续升级去掩盖真实原因。
+> **为什么 326 的语义依赖站点**（实测，不要写成跨站统一）：
+> 对 **own-site + 畸形链接**，`xdown` 返回 `326`，而 `tikvideo` 返回 `404`
+> （`douyin.com/`、`tiktok.com/`、`v.douyin.com/zzz` 实测均为 404）。
+> 所以不能只凭数字判定，必须结合平台覆盖。
+>
+> **反面教材（已否决）**：「326 一律 skipped」看起来更简单，但会让 `https://x.com/foo`
+> 这类**本平台畸形链接**也变成 skipped，一路跳到 P2，用户从「链接不合法」变成
+> 「提取失败/可重试」——精确性下降，且多花一次本可避免的 P2 尝试。
 
-**本地化负例**（`fixtures/raw/neg_unsupported_localized.json`）：`msg` 改成中文
-`"该链接属于 Twitter（X），请使用 xdown.app 下载"`，`p` 仍为 `"twitter"`。
-按旧（散文）判据会漏判成 `INVALID_URL`，按新（结构）判据稳定得到 `skipped`。
+**负例语料**：
+
+| 文件 | 场景 | 期望 |
+|---|---|---|
+| `fixtures/raw/neg_unsupported_no_p.json` | youtube 链接 @ xdown，`326` 且 **无 `p`** | `skipped` |
+| `fixtures/raw/neg_unsupported_localized.json` | 非覆盖 host，`326` 且 `p:"twitter"`，`msg` 中文 | `skipped`（`p` 与 `msg` 都不影响判定） |
+| `fixtures/raw/neg_own_host_malformed_326.json` | `x.com/foo` @ xdown，`326` 且无 `p` | `INVALID_URL`（终止性） |
 
 同一规则也解释了为什么终止性错误必须**立刻 break**：后续 provider 的 326 天生不可信。
 
----
+#### 3.4.1.1 「无 host」与「unknown 平台」：结论相同，理由不同（t32 补上）
+
+`326` 的归属判定**先问"有没有 host"，再问"host 归谁"**。这是两个问题：
+
+| 输入 | 解析出 host？ | 326 的判定 | 理由 |
+|---|---|---|---|
+| `https://unknown-site.com/video` | 是（`unknown-site.com`） | **`skipped`** | host 存在，但没有任何 provider 认领它；yt-dlp 可能支持，必须继续升级 |
+| `https://youtube.com/shorts/…` | 是（`youtube.com`） | **`skipped`** | host 存在，不归我管 |
+| `https://x.com/foo` | 是（`x.com`） | **`INVALID_URL`** | host 存在**且就是我的覆盖**，链接畸形 —— 有正面证据 |
+| `"this is not a url"` | **否** | **`skipped`** | 没有 host 可比对，无从谈起"覆盖"——**没有证据** |
+| `""`、`"   "`、`"https://"` | **否** | **`skipped`** | 同上 |
+
+**判据顺序（写死）**：
+
+```text
+statusCode == 326 时：
+  host 属于该 provider 的覆盖    → INVALID_URL（终止性）   ← 需要正面证据
+  其它一切（含 host 缺失）        → skipped，继续升级        ← 证据不足时的默认
+```
+
+**`INVALID_URL` 只由「正面证据」触发。** `x.com/foo` 之所以是终止性错误，是因为我们能证明
+`x.com` 就在 xdown 的覆盖内；没有 host 时这个证明根本无处着手。
+
+**为什么无 host 判 `skipped` 而不是 `INVALID_URL`**：
+
+1. **「走错站」的前提是有站。** 谈"该 provider 不覆盖"需要 host 作证据，没有 host 就没有证据。
+2. **证据不足时不得伪造终止性错误。** 一个错误的 terminal 会吃掉真实原因，让链条当场断掉 ——
+   这正是 §3.4.1 整节存在的理由。宁可多试一个 provider（浪费几次请求，可恢复），
+   也不要伪造一个"这不是链接"的结论（不可恢复）。
+3. **`INVALID_URL` 在这一层会偷换层次。** 「这不是链接」是 **preflight** 的判断，
+   判据是"能不能从输入里提取出 http(s) URL"；P1 的 `326` 说的是"这个 provider 处理不了"。
+   两者码相同但**证据来源完全不同**，在 P1 层颁一个 preflight 的结论就是越界。
+
+> ### 这类输入在 live 里根本到不了 P1
+>
+> 实测（2026-12-10）：
+> - `resolve("this is not a url")` → `INVALID_URL` + `hint: "preflight"`，**0 请求**
+> - `extractFirstUrl("this is not a url")` → `null`，`reason: "no http(s) scheme in the input"`
+> - 更硬的一条：`extractFirstUrl("https://")` → `null`，`reason: "the scheme is not followed by a host"`
+>   ⇒ **凡能过 preflight 的 URL，结构上必然有 host**
+>
+> 所以「无 host 的 326」只可能在 **replay** 里被走到。它是"如何解释离线快照"的规则，
+> **不是用户路径**。用户看到的「这不是链接」由 preflight 负责，那是另一层的 `INVALID_URL`。
+>
+> 因此不必担心"判 skipped 会给用户误导读性可重试" —— 那条路径不存在。
+
+**两实现判定是否等价（2026-12-10 实测，19 个形态逐一比对）**：Node 的 `hostOf()` 与 Kotlin 的
+`Text.parseUrl()?.host` 在 **null-ness**（唯一影响本分支的量）上 17/19 一致；残余 2 个分歧是
+`https:x.com/a` 与 `http:/x.com/a` —— WHATWG 会把缺 `//` 的形态折叠出 host，而 Kotlin 手工解析
+要求字面 `://`。**这两种形态都会被 §11 的 `extractFirstUrl()` 拒绝**
+（`reason: "no http(s) scheme in the input"`），所以 `request.url` / `extracted_url` 永远不是它们，
+**在可达域内两实现等价**。若将来放宽提取规则，这里会成为真分歧点。
+
+**`reachability` 标记（防一次可预见的误读）**
+
+无 host 的快照必须标 `"reachability": "replay-only"`。含义：
+
+> 这条 fixture 记录的是**上游对某种输入的真实回答**，而**不是用户路径的预期结果**。
+
+具体的误读风险：有人看到 `neg_invalid_xdown.json` 写着「326 → skipped」，会推断
+「用户粘一段垃圾文本会得到 `skipped`」。**实际上他会得到 preflight 的 `INVALID_URL`，0 请求。**
+两张码不同、层次不同，唯一相同的是输入字符串。
+
+标记的取值：
+
+| 值 | 含义 |
+|---|---|
+| `replay-only` | 只可能在离线复放里走到；live 路径结构上无法产生（需在 `reachability_why` 写明理由） |
+| 缺省 | 普通用例，live 与 replay 都会走到 |
+
+门禁 `replay-only-marker` 强制：**凡 `statusCode: 326` 且 `request.url` 解析不出 host 的快照，
+必须声明 `reachability: "replay-only"`**。理由与 `declare-outcome` 相同 —— 让「该标而没标」
+本身成为失败，而不是靠人记得。
+
+**实现提示**：`detectPlatform()` 把「解析不出 host」与「host 认不出」都收敛成 `unknown`，
+所以 326 判定**不能只调 `detectPlatform`**，必须先看 host 是否存在
+（Node 侧 `hostOf()`，Kotlin 侧 `Text.parseUrl(url)?.host`）。
+
+**边界语料**：`fixtures/raw/neg_invalid_xdown.json`（`request.url = "this is not a url"`，
+`expect_outcome: "skipped"`）。这条快照曾长期没有 `expect_outcome`，因此**从未被门禁校验** ——
+Node 判 `skipped`、Kotlin 判 `INVALID_URL`，两实现分歧而 295 条全绿。现在门禁强制
+**凡带 `statusCode: 326` 的 raw 快照都必须声明 `expect_outcome`**（见 `declare-outcome` 检查）。
+
+**跨实现现状（2026-12-10 重读文件后确认）**：两侧**已经一致**，均判 `skipped`：
+- Node：`lib/errors.mjs` 的 `if (hostOf(sourceUrl) === null) return true;`
+- Kotlin：`Contract.kt:223` 的 `if (Text.parseUrl(url)?.host.isNullOrBlank()) return true`
+
+> 记录一次踩坑：本节初稿曾写「Kotlin 侧还是 `return false`，待改」——那是**引用了更早读到的旧内容**。
+> 实际 `Contract.kt` 在此前已被改为 `return true`。**「声称文件内容是 X」之前必须重读文件**，
+> 不要用记忆里的版本，尤其是别人作用域里的文件。
 
 ## 4. 三条铁律（每一条都有实测证据）
 
@@ -385,6 +503,144 @@ DO   下载 403/410 → 重新 resolve，拿新 URL
 
 ---
 
+### 5.4 `group`：资源边界（区分「档位」与「独立资源」）
+
+> 没有这个维度时，UI 只能把 `assets` 当「同一内容的档位」单选 →
+> **图集/多视频帖只能下第一个**（用户报告的实际问题）。
+
+| 字段 | 类型 | 缺省 | 含义 |
+|---|---|---|---|
+| `group` | integer ≥ 0 | `0` | 同一 group = 同一份资源的替代档位 |
+| `role` | `"main"` \| `"cover"` | `"main"` | 它在 UI 上放哪 |
+
+- **同 `group`** = 同一资源的替代档位，**互斥选择**（1080p 与 720p 二选一）。
+- **不同 `group`** = 独立资源，**可并列、可多选**（图集第 1 张与第 2 张）。
+- **`role: "cover"`** = 预览位，**不列为下载档位**。
+
+两个字段都有缺省值，所以**单资源结果不需要写它们**，现有语料零改动。
+
+#### 5.4.1 判据是语义的，不是 URL 特征（实测否决了 URL 反推）
+
+`group` 在**产生处**决定，即「provider 这次响应里的资源边界」：
+
+```text
+provider 只给了一条内容（一个视频 + 它的若干档位/附属物） → 全部 asset 同一 group
+provider 给了列表（图集、多视频）                        → 列表元素各自一个 group
+```
+
+**为什么不能用 URL 相似度反推**（2026-12-10 实测，两个 provider 都验过）：
+
+| 候选判据 | X（xdown） | 抖音（tikvideo） | 结论 |
+|---|---|---|---|
+| `source_url` 里的 `amplify_video/<id>` | ✅ 5 档 + 封面同 id | ❌ 3 个 asset 无任何公共 id | 不可跨站 |
+| `filename` 里的 id | ❌ 每档 slug 不同 | ✅ 但带的是**帖子 id**，不是媒体 id | 语义错 |
+| JWT payload `url` 相同 | ❌ 档位之间 url 必然不同（`2160x3050` vs `1080x1524`） | ❌ 同上 | 与「档位」定义自相矛盾 |
+| DOM 块（`tw-video` / `tik-video`） | 单块（未观测多块） | 单块 | 见下方限制 |
+
+抖音那三个 asset 分别来自 `v5-dy-ov-experiment.zjcdn.com`（路径哈希）、
+`aweme.snssdk.com?video_id=…`、`lf9-music-east.douyinstatic.com/ies-music-hj/<id>.mp3` ——
+**三种互不相干的身份编码**。按 URL 反推会得出「3 个独立 group」，而它们是**同一篇作品的两个档位 + 一条音轨**。
+
+> **已知限制**：DOM 块（一个 `tw-video` / `tik-video` 容器 = 一份资源）是**合理但未被验证**的
+> 结构信号 —— 现有两条真实抓取都只有一个块，没有多块样本。
+> **在拿到真实的多资源抓取之前，不得把它写成判据。** 见 §5.4.3。
+
+#### 5.4.2 `role` 由「族」决定，不由 label
+
+**判据（两个条件必须同时成立）**：
+
+```text
+role(asset) = "cover"  iff
+      asset.source_url == cover            （逐字节相同）
+  AND 该 asset 所在 group 内存在非画面主体    （ext ∈ {mp4, webm, m4a, mp3}）
+```
+
+其余一律 `role: "main"`。**禁止用 label 文本判定**（`"Download Photo"` 是英文散文，
+站点一改文案就失效，同 §3.4.1 的教训）。
+
+##### 为什么必须有第二个条件（真实抓取踩到的）
+
+`cover` 字段取的是页面第一个 `<img>`。**视频帖**里那个是视频缩略图；但**纯图集没有视频缩略图**，
+第一个 `<img>` 就是**第 1 张内容图本身**。
+
+只按「与 cover 同源 ⇒ cover」一刀切，会把第 1 张图移出下载列表：
+
+| 场景 | 一刀切的结果 | 正确结果 |
+|---|---|---|
+| 视频 + 缩略图（`a_x`） | 缩略图标 cover ⇒ 正确 | 同左 |
+| **纯图集 2 张**（真实抓取） | 第 1 张被标 cover ⇒ **用户只拿到第 2 张** | 两张都是 main ⇒ 都能下 |
+
+**用户报的本来就是「只能下载第一个」。这个缺陷会把「只能下第 1 张」恶化成「只能下第 2 张，
+第 1 张彻底消失」—— 修复后的行为比修复前更差。**
+
+这与 §5.4.3 的「可互替」判据自洽：封面与视频**不可互替**（一个是缩略图、一个是内容），
+所以它是附属品；而图集里两张图**同为内容**，都可下载。
+
+**封面跟随所属资源的 group，不单独成组。** `group` 与 `role` 是正交维度：
+- `group` 回答「用户会把它当成几样东西」→ 封面**不是**独立的一样东西
+- `role` 回答「它在 UI 上放哪」→ 预览位
+
+若给封面独立 group，UI 会显示「资源 2」，用户以为有两样要下 —— **维度混用会造成这种错**。
+
+**去重要求**：在有非画面主体的 group 里，封面那一项**不得同时**出现在「可选下载档位」与「预览位」。
+当前 `a_x` 的实现把同一 URL 既当 `label: "Download Photo"` 的档位、又存进 `cover` —— 标 `role: "cover"` 即可消除重复。
+
+**边界语料**：
+- `fixtures/positive/f_xgallery.real.json` —— **真实图集**（2 张独立图，0 个 cover），
+  钉住「纯图集不得有 asset 被判 cover」
+- `fixtures/positive/a_x.json` —— 视频 + 缩略图（1 个 cover），钉住另一半
+
+> **这条缺陷只有真实语料才能暴露。** 合成语料是按假设造的，假设里没有「纯图集时 cover
+> 指向内容图」这种情况 —— 判据在 synthetic 上全绿，在真实数据上会吃掉用户的一张图。
+> 这是「合成语料用来测判据、不用来推导判据」的反面教材。
+
+#### 5.4.3 音频归组：判据是「可互替」，不是 URL
+
+| 来源 | 归属 | 理由 |
+|---|---|---|
+| P2（yt-dlp）的 `ba`（音轨） | **同 group**，算档位 | 它明确是「这个视频的音轨」，与视频互替 |
+| P1/P3 站点**独立提供**的 mp3（如抖音背景音乐） | **独立 group** | 有独立 id 与独立时长，是站点单独给的一个文件 |
+
+判据：**选 A 还是选 B，得到的是不是同一个东西？**
+- 选 1080p 或 720p → 同一个视频（可互替）→ 同 group
+- 选 mp4 或站点给的 mp3 → 内容长度都不同（不可互替）→ 不同 group
+
+用「可互替」而不是 URL 特征，是因为它更本质，也更难被站点改版破坏。
+
+#### 5.4.4 语料史：从「零覆盖」到「真实抓取」
+
+**阶段 1 —— 零覆盖（2026-12-10 上午）**：`fixtures/**/*.json` 中含图集字段的一个都没有，
+多资源分支是**从未被任何测试执行过的死代码**，而 §5.4 正是为它而写。
+该状态已产生真实后果：某实现对图集图片**硬编码 `ext: 'jpg'`**，而抖音图集实际常是
+`.webp` / `.jpeg` —— 因为分支从未执行，一直没暴露。
+
+**阶段 2 —— 合成语料（同日，先补）**：`d_gallery.synthetic.json` / `e_mixed.synthetic.json`。
+作用是让分支**被执行**，代价是它们encoding的是我的假设。
+
+**阶段 3 —— 真实抓取（同日 13:21，captain 抓到）**：`f_xgallery.real.json` + 上游
+`fixtures/raw/f_xgallery_real_xdown.json`，源 `https://x.com/Jinsheng_0_0/status/2115629625523236971/photo/2`。
+
+**阶段 3 立刻推翻了阶段 2 的一个假设**：合成图集里我没让 `cover` 指向内容图，
+而真实的纯图集**必然**如此（第一个 `<img>` 就是第 1 张图）⇒ §5.4.2 的原始判据会吃掉一张图。
+
+> **教训（比结论本身更重要）**：
+> 合成语料能证明「判据被实现且自洽」，**但不能证明判据是对的** —— 因为合成语料由同一套
+> 假设生成。假设错了，语料和判据会一起错，门禁全绿。
+> **真实语料的价值不是"更权威的数据"，而是它由别人（站点）的假设生成，能证伪我的假设。**
+
+**当前覆盖**：
+
+| 语料 | 场景 | 钉住什么 |
+|---|---|---|
+| `f_xgallery.real.json` | 真实图集 2 张 | 纯图集不得有 cover；两张都可下 |
+| `a_x.json` | 视频 5 档 + 缩略图 | 缩略图必须标 cover |
+| `b_douyin.json` | 视频 2 档 + 独立音轨 | 音轨独立成组 |
+| `d_gallery.synthetic.json` | 4 张图 | 图集各自成组 |
+| `e_mixed.synthetic.json` | 视频 + 封面 + 3 图 | 混合场景 |
+
+**仍未验证**：DOM 块（`photo-list` / `tw-video`）作为分组信号、抖音图集的真实 HTML 形状 ——
+需要抖音图文帖的真实抓取。
+
 ## 6. Provider 接口
 
 ### 6.1 签名（Node 参考实现）
@@ -459,7 +715,7 @@ body:            q=<urlencode(链接)>
 
 | 平台 | 顺序 | 依据 / 实测状态 |
 |---|---|---|
-| `x` | `xdown` → `tikvideo` | xdown 实测返回 5 档 + 封面；**tikvideo 明确不支持 X**（326 + `p:"twitter"`），实际会被跳过 |
+| `x` | `xdown` → `tikvideo` | xdown 实测返回 5 档 + 封面；**tikvideo 不覆盖 X** ⇒ 其 326 判 skipped（§3.4.1 / §6.4.2），实际会被跳过 |
 | `douyin` | `tikvideo` → `xdown` | tikvideo 实测返回 3 份资源且全部下载成功；xdown 对抖音未验证 |
 | `tiktok` | `tikvideo` → `xdown` | 同源实现，未单独实测（`platform=tiktok` 尚无正向语料） |
 | `unknown` | `xdown` → `tikvideo` | 兜底 |
@@ -478,10 +734,11 @@ body:            q=<urlencode(链接)>
 
 **为什么非 P1 平台必须先试 P2，而不是先问 P1：**
 
-1. **P1 对不覆盖的 host 一律回 `statusCode: 326`**，且报文里是一句"这个链接属于 XX 站，去用
-   XX 下载器"（实测：tikvideo 收到 X 链接即如此，见 §3.4.1）。这个回答**不携带**任何关于
-   "内容到底存不存在"的信息。
-2. 若先问 P1，`326` 会被映射成 `INVALID_URL`（**终止性**码，§3.4），链条当场断掉，
+1. **P1 对不覆盖的 host 一律回 `statusCode: 326`**，报文里可能附带一句"这个链接属于 XX 站"
+   的提示，也可能什么都不带（实测 youtube / vimeo 链接在两个站点上都没有 `p` 字段，见 §3.4.1）。
+   这个回答**不携带**任何关于"内容到底存不存在"的信息。
+2. 若先问 P1，且判定规则写错（例如按 `p` 是否存在来判），`326` 会被映射成 `INVALID_URL`
+   （**终止性**码，§3.4），链条当场断掉，
    **P2 永远轮不到**——而 P2 恰恰是这些平台唯一可能成功的路径。
 3. 所以顺序不是"哪个强先试哪个"，而是**"谁有资格回答先问谁"**：对一个 P1 明确不支持的 host，
    先问 P1 只会得到一个假答案。
@@ -493,6 +750,25 @@ body:            q=<urlencode(链接)>
 不是契约许可。t15 的验收要求是"非 P1 平台首跳必须是 P2"。
 
 ---
+
+#### 6.4.2 provider → 覆盖平台（§3.4.1 判据的唯一数据源）
+
+§3.4.1 判定 `326` 要看「host 是否属于该 provider 的覆盖」，因此这张表必须是**规范性**的，
+两侧实现照抄，不得各自推断：
+
+| provider | id | 覆盖平台 | 对应 host 后缀 |
+|---|---|---|---|
+| xdown | `xdown.api/ajaxSearch` | `x` | `x.com`、`twitter.com` |
+| tikvideo | `tikvideo.api/ajaxSearch` | `douyin`、`tiktok` | `douyin.com`、`iesdouyin.com`、`tiktok.com` |
+
+- **不在表里的平台一律视为「不覆盖」** ⇒ 该 provider 的 `326` 判 `skipped`。
+- `unknown` 平台不是任何 provider 的覆盖项，所以它对每个 P1 都是「不覆盖」——
+  这与 §6.4.1 的「非 P1 平台先试 P2」是一致的，不是巧合。
+- 平台判定用 §11 的 `detectPlatform()`（只看 host），**不看 `p` 字段**（见 §3.4.1）。
+
+> 该表只用于**判定 326**，不改变 §6.4 的尝试顺序。顺序回答"先问谁"，
+> 覆盖回答"谁有资格说这链接合法"——两个问题不能混。
+
 
 ## 7. 限流与合规
 
@@ -946,3 +1222,4 @@ X 样本的 5 个渲染（`quality` 由 URL 推导，`label_quality_hint` 为标
 | v1.1 | `quality_source` 增 `provider-metadata` 档并强制配套警告（t11）。 |
 | v1.2 | 新增 §11 输入归一化：分享原文 → 首个 http(s) URL；ASCII 白名单取代 `\s`；`fixtures/input/` 21 条语料 + 10 个 mutant 反证（t12）。 |
 | **v1.3** | **修 t6 审查的 4 处契约自身缺陷 + 1 处裁决（t16）**：<br>· **M5** §2.1 `source_url` 改为"实际被解析的链接"（原写"用户原样输入"，与 §11.3 N2 不变量冲突），新增 `input_raw` 承载原文<br>· **M6** §11.2 第 4 步两张表按作用域改名 `SENTENCE_TRAILING_STRIP` / `URL_BODY_KEEP`，`?` 的两种位置各自明确，矛盾消除<br>· **M7** §3.3 写死 `retryable` 语义（"重新跑整个事务能否成功"，非"重放本请求"）；下载阶段 **403/410 一律归 `URL_EXPIRED` + `retryable:true`**，与解析阶段的 `PRIVATE` 划清界限<br>· **L2** §3.4.1 跳过判据改为结构性 `statusCode==326 && p 非空`，`msg` 降为佐证，附本地化负例<br>· **M1** §11.2 第 1 步 `&nbsp;` 族改为约束**可观测结果**（非可打印 ASCII），不再写死不可观测的中间码位<br>· **P05** 裁决保持 `null`，写入"已知限制 #3"并配语料 `38`<br>· **H2** 新增 §6.4.1：非 P1 平台必须**先试 P2**，附理由与 t15 过渡状态登记 |
+| **v1.4** | **修 §3.4.1 的 326 判据（t27/t28）**：原判据要求 `326 && p 非空` 才判 skipped，实测 `p` 常缺失（youtube/vimeo 在两个站点上都无 `p`）且存在时也可能是错的（instagram 链接返回 `p:"twitter"`），导致「走错站」被误判成 `INVALID_URL`（终止性），吃掉 yt-dlp 的真实失败原因，用户看到「链接不合法」。<br>· 改为 **host 覆盖判据**：`326` + host 不属于该 provider 的平台覆盖 ⇒ `skipped`；属于 ⇒ `INVALID_URL`（§6.4.2 新增 provider→覆盖平台表）<br>· **`p` 与 `msg` 一律不参与判定**，只进 `note`<br>· 记录实测：326 的语义依赖站点（own-site 畸形链接 xdown→326、tikvideo→404），故不能只看数字<br>· 新增语料 `neg_unsupported_no_p` / `neg_own_host_malformed_326`，并加强门禁：抹掉 p/msg 后判定不得变化 |

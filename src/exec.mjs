@@ -90,9 +90,12 @@ export function runCaptured(command, args, options = {}) {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill('SIGKILL');
-      } catch {}
+      // One kill implementation, not two. This used to be an inline try/catch
+      // here and a separate exported `killQuietly()` that nothing ever called —
+      // so the helper was dead code and the timeout path was only ever proven by
+      // stubbing `timedOut: true`. Routing through the helper makes the real
+      // timer the thing a test can catch: delete the call and the child survives.
+      killQuietly(child);
     }, timeoutMs);
     child.on('close', () => clearTimeout(timer));
   });
@@ -112,7 +115,11 @@ function asErrno(error) {
 /**
  * Kill a lingering tree on Windows in one shot (best effort, never throws).
  *
- * @param {{kill?: (signal?: string) => boolean}|null|undefined} child
+ * `kill` is typed from `ChildProcess` rather than `(signal?: string)` so a real
+ * child can be passed straight in — the narrower duck type rejected Node's
+ * `number | Signals` overload.
+ *
+ * @param {{kill?: import('node:child_process').ChildProcess['kill']}|null|undefined} child
  * @returns {void}
  */
 export function killQuietly(child) {

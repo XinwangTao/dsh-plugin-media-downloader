@@ -10,8 +10,9 @@
 //
 // Why yt-dlp is a *provider* and not just an extractor: for a YouTube/Instagram/
 // Bilibili link the two P1 sites answer 326 ("this belongs to Twitter, use
-// xdown.app"), so a chain that only orders P1 first can never reach them. The
-// chain therefore orders providers by platform, not by preference.
+// xdown.app") — a skip under CONTRACT.md §3.4.1, but still a request spent on a
+// site that cannot help. The chain therefore orders providers by platform
+// (§6.4.1), not by preference.
 //
 // Measured on this PC (2026-12-09, CONTRACT.md §8): yt-dlp 2026.12.06 times out
 // on v.douyin.com and gets ConnectionReset (10054) on x.com — the same domains
@@ -426,6 +427,10 @@ export function withStatus(classified) {
  * @property {string|null} [cookiesFile]
  * @property {string|null} [ffmpegLocation]
  * @property {boolean} [allowMerge]
+ * @property {typeof runCaptured} [run] injection seam — same one `ytDlpDownload`
+ *   has always had. Without it the assembly below (descriptors -> ResolveResult,
+ *   and `validId()`) was unreachable from a test, so only the failure paths of
+ *   this function were ever executed.
  */
 
 
@@ -446,6 +451,7 @@ export async function ytDlpResolve({
   cookiesFile = null,
   ffmpegLocation = null,
   allowMerge = true,
+  run = runCaptured,
 }) {
   // SSRF gate before the interpreter is even spawned: yt-dlp would happily fetch
   // `http://127.0.0.1:8080/admin` on our behalf.
@@ -456,24 +462,24 @@ export async function ytDlpResolve({
 
   const args = buildYtDlpArgs({ url, mode: 'json', cookiesFile, ffmpegLocation, socketTimeout: 20, retries: 1 });
 
-  let run;
+  let runOut;
   try {
-    run = await runCaptured(python, args, { timeoutMs });
+    runOut = await run(python, args, { timeoutMs });
   } catch (error) {
     return withStatus(classifyYtDlpFailure({ spawnError: error }));
   }
 
   let json;
   try {
-    json = JSON.parse(run.stdout);
+    json = JSON.parse(runOut.stdout);
   } catch {
-    return withStatus(classifyYtDlpFailure({ code: run.code, timedOut: run.timedOut, stderr: run.stderr }));
+    return withStatus(classifyYtDlpFailure({ code: runOut.code, timedOut: runOut.timedOut, stderr: runOut.stderr }));
   }
 
   // `JSON.parse('null')` is legal JSON and yields null; treat any non-object as a
   // provider that produced nothing rather than crashing on `.entries`.
   if (json === null || typeof json !== 'object') {
-    return withStatus(classifyYtDlpFailure({ code: run.code ?? 0, stderr: run.stderr }));
+    return withStatus(classifyYtDlpFailure({ code: runOut.code ?? 0, stderr: runOut.stderr }));
   }
 
   // A playlist URL is not a single video; take the first entry and say so.

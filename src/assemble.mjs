@@ -24,10 +24,25 @@ import { loadProbeLib } from './paths.mjs';
 
 const VIDEO_EXTS = new Set(['mp4', 'webm']);
 
+// ---- §5.4 resource boundaries ------------------------------------------------
+//
+// `group` answers "how many separate things will the user think this is"; `role`
+// answers "where does it sit in the UI". They are orthogonal: a cover shares its
+// resource's group and is not a resource of its own (CONTRACT §5.4.2).
+//
+// Both fields have defaults (`0` / `"main"`), so a single-resource result does not
+// write them at all — that keeps every existing fixture and serialised result
+// byte-identical.
+
+/** §5.4.2: the picture family. Only these can ever be a preview slot. */
+const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp']);
+/** §5.4.2: "non-picture subject" — the precondition for a cover to exist at all. */
+const NON_PICTURE_EXTS = new Set(['mp4', 'webm', 'm4a', 'mp3']);
+
 /**
  * A provider-side rendition descriptor, before it becomes a contract Asset.
- * Extra keys (`quality_from`, `id`, `delivery`, …) are consumed here and not
- * copied into the asset.
+ * Extra keys (`quality_from`, `id`, `delivery`, `_origin`, `_matchesCover`, …)
+ * are consumed here and not copied into the asset.
  *
  * @typedef {object} AssetInput
  * @property {string} url
@@ -50,6 +65,13 @@ const VIDEO_EXTS = new Set(['mp4', 'webm']);
  * @property {string|null|undefined} [gateway_url]
  * @property {boolean|undefined} [is_hd_hint]
  * @property {number|null|undefined} [label_quality_hint]
+ * @property {number|undefined} [group]  CONTRACT 5.4 resource boundary; omit for the default 0
+ * @property {'main'|'cover'|undefined} [role]  CONTRACT 5.4.2 UI slot; omit for "main"
+ * @property {'rendition'|'photo'|'audio'|undefined} [_origin] provider-side
+ *   provenance: WHICH loop produced this descriptor. The §5.4 post-pass groups on
+ *   this rather than on URL similarity — "同一份资源的档位" is a fact the producing
+ *   loop already knows, and inferring it back from URLs is what §5.4.1 measured to
+ *   fail (three unrelated id encodings for one Douyin post).
  */
 
 /**
@@ -121,7 +143,103 @@ export async function buildAsset(input) {
     ttl_s: input.ttl_s ?? null,
     measures: null,
     verified: null,
+    // §5.4: written only when the provider supplied a non-default value. The
+    // defaults (`0` / `"main"`) are omitted on purpose — writing them everywhere
+    // would churn every existing fixture and bury the real change in noise.
+    ...(input.group !== undefined ? { group: input.group } : {}),
+    ...(input.role !== undefined ? { role: input.role } : {}),
   };
+}
+
+/**
+ * Assign §5.4 `group` and §5.4.2 `role` across a completed asset list.
+ *
+ * Two passes, because `role`'s precondition is a fact about the WHOLE result:
+ * a cover only exists when the result has a non-picture subject. In a pure
+ * gallery there is no video thumbnail, so the page's first `<img>` — which is
+ * what `cover` holds — **is the first content picture**. Deciding `role` inside
+ * the loop would move that picture out of the download list and hand the user
+ * one image instead of two (measured on `x.com/.../photo/2`).
+ *
+ * Grouping uses the provenance the provider loop recorded, never URL similarity:
+ * §5.4.1 measured that one Douyin post encodes its three assets in three
+ * unrelated ways, so URL-based grouping splits a single resource into three.
+ *
+ * Mutates the assets in place and returns them.
+ *
+ * @param {Asset[]} assets
+ * @param {{cover?: string|null, origins?: Map<Asset, string>}} [context]
+ * @returns {Asset[]}
+ */
+export function assignGroupsAndRoles(assets, context = {}) {
+  const cover = typeof context.cover === 'string' && context.cover ? context.cover : null;
+  const origins = context.origins ?? new Map();
+  const hasNonPicture = assets.some((asset) => NON_PICTURE_EXTS.has(String(asset.ext).toLowerCase()));
+
+  // Group 0 is the main resource and is the schema default, so numbering starts
+  // at 1 whenever a subject exists; a gallery without one numbers from 0.
+  let nextGroup = hasNonPicture ? 1 : 0;
+
+  for (const asset of assets) {
+    const origin = origins.get(asset);
+    // §5.4.2: byte-identical to the cover field. Never a label comparison.
+    const matchesCover = Boolean(cover) && asset.source_url === cover;
+    const isPicture = IMAGE_EXTS.has(String(asset.ext).toLowerCase());
+
+    // §5.4.2: a cover needs BOTH a byte-identical source_url and a non-picture
+    // subject. It keeps the main resource's group (0, the default) — a cover is
+    // not a separate thing the user downloads, it is a slot in the UI.
+    if (hasNonPicture && isPicture && matchesCover) {
+      asset.role = 'cover';
+      continue;
+    }
+
+    // Pure gallery: every picture is independent content, including the one that
+    // happens to sit at the cover URL.
+    if (!hasNonPicture) {
+      if (origin === 'photo' || isPicture) asset.group = nextGroup++;
+      continue;
+    }
+
+    // With a subject present, list elements are independent resources.
+    if (origin === 'photo') {
+      asset.group = nextGroup++;
+      continue;
+    }
+    // Everything else — the video's renditions, and P2's `ba` audio track — is
+    // mutually substitutable with the main resource ⇒ group 0, left implicit.
+  }
+
+  return renumber(assets);
+}
+
+/**
+ * §5.4 requires group ids to be contiguous from 0. A cover keeps group 0 without
+ * consuming a number, so a naive counter can skip (e.g. 0,0,2). Renumber the
+ * distinct ids in first-seen order and leave every default-0 asset unmarked.
+ *
+ * @param {Asset[]} assets
+ * @returns {Asset[]}
+ */
+function renumber(assets) {
+  /** @type {Map<number, number>} */
+  const remap = new Map();
+  let next = 0;
+  for (const asset of assets) {
+    const group = typeof asset.group === 'number' ? asset.group : 0;
+    if (!remap.has(group)) remap.set(group, next++);
+  }
+  if (next <= 1) {
+    // One resource: every group is the default 0, so nothing needs writing.
+    for (const asset of assets) delete asset.group;
+    return assets;
+  }
+  for (const asset of assets) {
+    const mapped = /** @type {number} */ (remap.get(typeof asset.group === 'number' ? asset.group : 0));
+    if (mapped === 0) delete asset.group;
+    else asset.group = mapped;
+  }
+  return assets;
 }
 
 /**
@@ -159,6 +277,8 @@ export async function assembleResult(input) {
   const built = [];
   /** @type {Map<string, Asset>} */
   const bySource = new Map();
+  /** @type {Map<Asset, string>} */
+  const origins = new Map();
   /** @type {Set<string>} */
   const declaredOnly = new Set();
   let deduped = 0;
@@ -172,6 +292,7 @@ export async function assembleResult(input) {
       continue;
     }
     if (descriptor.quality_from === 'provider-metadata') declaredOnly.add(key);
+    if (descriptor._origin !== undefined) origins.set(asset, descriptor._origin);
     bySource.set(key, asset);
     built.push(asset);
   }
@@ -182,6 +303,14 @@ export async function assembleResult(input) {
       message: `${deduped} rendition(s) collapsed onto an already-seen source_url; dedupe is exact-string, per CONTRACT §5.1`,
     });
   }
+
+  // ---- §5.4 resource boundaries ---------------------------------------------
+  //
+  // `parsed.cover` is the authoritative cover value, so the byte-equality test
+  // lives here: one implementation, so "identical to the cover field" cannot
+  // drift between providers. Providers still declare WHERE each asset came from
+  // (`_origin`, set at their production point); nothing is inferred afterwards.
+  assignGroupsAndRoles(built, { cover: parsed.cover ?? null, origins });
 
   for (const asset of built) {
     if (VIDEO_EXTS.has(asset.ext) && asset.quality == null) {

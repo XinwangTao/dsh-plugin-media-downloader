@@ -9,6 +9,13 @@ import { decodeEntities, normLabel, sanitizeFilename, dedupeKey } from './entiti
 import { decodeJwt, expToIso } from './jwt.mjs';
 import { qualityFromUrl, labelQualityHint, HD_HINT_SOURCE, VIDEO_EXTS } from './derive.mjs';
 
+/** §5.4.3：站点单独提供的音乐文件（不是"这个视频的音轨"）。路径特征与 §5.2 一致。 */
+const STANDALONE_MUSIC = /ies-music|\/music\//i;
+/** §5.4.2/5.4.3：图片族。与 cover 同源的图片是预览位，其它图片各成一组。 */
+const IMAGE_EXTS = new Set(['jpg', 'png', 'webp']);
+/** §5.4.2：「非画面主体」—— 只有它们存在时，与 cover 同源的图片才是预览位而非内容。 */
+const NON_PICTURE_EXTS = new Set(['mp4', 'webm', 'm4a', 'mp3']);
+
 export { qualityFromUrl, labelQualityHint };
 
 export const GATEWAY_HOSTS = new Set(['dl.snapcdn.app']);
@@ -120,6 +127,8 @@ export function parseAjaxSearch(body, ctx = {}) {
   const byOrigin = new Map();
   let entityDecodedHrefs = 0;
   const ttls = [];
+  // CONTRACT.md §5.4 的资源边界在循环之后统一分配（需要先知道全量 asset 的类型构成）。
+
 
   for (const a of anchors) {
     if (a.hrefRaw !== a.href) entityDecodedHrefs++;
@@ -198,8 +207,42 @@ export function parseAjaxSearch(body, ctx = {}) {
       measures: null,
       verified: null,
     };
+    // 只打标记，不在这里定 role —— 封面是否成立取决于**整个结果**有没有非画面主体，
+    // 那是循环结束才知道的事（纯图集里"封面"其实就是第 1 张内容图）。见下方 post-pass。
+    asset._matchesCover = Boolean(cover && originUrl === cover);
+
     byOrigin.set(key, asset);
     assets.push(asset);
+  }
+
+  // ---- §5.4 group / role ----------------------------------------------------
+  //
+  // 两趟的理由：role 的前提是「这个结果里有没有非画面主体」，而纯图集**没有** ——
+  // 此时 cover 取的是页面第一个 <img>，也就是第 1 张内容图本身。
+  // 若在循环里就按「与 cover 同源 ⇒ cover」，会把用户唯一能看到的第 1 张图移出下载列表
+  // （实测真实图集 https://x.com/.../photo/2 正是如此，2 张图只剩 1 张可下）。
+  const hasNonPicture = assets.some((a) => NON_PICTURE_EXTS.has(a.ext));
+  let nextGroup = hasNonPicture ? 1 : 0;
+  for (const a of assets) {
+    const matchesCover = a._matchesCover;
+    delete a._matchesCover;
+    const isPicture = IMAGE_EXTS.has(a.ext);
+
+    // 封面：**只在有非画面主体时成立**，且必须与 cover 逐字节同源。
+    // 它跟随主资源的 group（缺省 0），不单独成组 —— group 与 role 正交。
+    if (hasNonPicture && isPicture && matchesCover) {
+      a.role = 'cover';
+      continue;
+    }
+    if (!hasNonPicture) {
+      // 纯图集：每张图都是独立内容，各自一组（包括与 cover 同源的那张）
+      a.group = nextGroup++;
+      continue;
+    }
+    // 有主体时：图片是不可互替的独立资源；站点自带独立 id 的音轨同理。
+    if (isPicture) { a.group = nextGroup++; continue; }
+    if (STANDALONE_MUSIC.test(a.source_url)) { a.group = nextGroup++; continue; }
+    // 其余（视频各档位、P2 的 ba 音轨）互相可替 ⇒ 同组 0，字段缺省不写
   }
 
   if (!assets.length) throw new ParseError('all_anchors_unusable', 'anchors present but none yielded a usable asset');

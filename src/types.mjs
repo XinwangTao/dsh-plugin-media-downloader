@@ -71,6 +71,11 @@
  * @property {number|null} ttl_s
  * @property {Measures|null} measures
  * @property {object|null} verified
+ * @property {number} [group] CONTRACT 5.4 resource boundary. Absent means 0
+ *   ("the one resource of this result"), so single-resource providers omit it.
+ * @property {'main'|'cover'} [role] CONTRACT 5.4.2 UI slot. Absent means "main".
+ *   A cover shares its resource's group: `group` says how many things the user
+ *   sees, `role` says where each one sits — orthogonal, never merged.
  */
 
 /**

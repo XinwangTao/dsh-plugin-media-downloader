@@ -8,6 +8,7 @@
 //   node plugins/media-downloader/test/run-tests.mjs --filter download
 
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -29,6 +30,7 @@ import {
   tiktokItemFrom,
 } from '../src/providers/p3.mjs';
 import { assembleResult } from '../src/assemble.mjs';
+import { probeErrorRules } from '../src/probe-bridge.mjs';
 
 const HERE = import.meta.dirname;
 const FILTER = process.argv.includes('--filter') ? process.argv[process.argv.indexOf('--filter') + 1] : null;
@@ -49,6 +51,17 @@ async function test(name, fn) {
     console.log(`FAIL  ${name}  (${Date.now() - started} ms)`);
     console.log(String(error?.stack ?? error).split('\n').slice(0, 6).map((line) => `      ${line}`).join('\n'));
   }
+}
+
+/**
+ * What a UI would actually offer as a download: everything that is not a preview
+ * slot. CONTRACT §5.4.2 — `role` defaults to "main", so absence means downloadable.
+ *
+ * @param {any[]} assets
+ * @returns {any[]}
+ */
+function selectDownloadable(assets) {
+  return assets.filter((asset) => (asset.role ?? 'main') !== 'cover');
 }
 
 // ---- helpers ----------------------------------------------------------------
@@ -73,10 +86,9 @@ function tmpdir(tag) {
 }
 
 // A short, synthetic h264 file (generated locally with ffmpeg from lavfi
-// `testsrc2`; see fixtures/media/README.md). It is not upstream media and it is
-// not a recording of anything: the engine tests only need real bytes whose magic
-// number is `ftyp` and whose container ffprobe recognises, plus a size large
-// enough to exercise a 200 KB resume offset.
+// sources), not captured media: this repository distributes no media bytes, and
+// the transfer tests only need a real container so the magic check has something
+// to recognise. See fixtures/media/README.md.
 const MP4 = fs.readFileSync(path.join(FIXTURES_DIR, 'media', 'sample.mp4'));
 
 /** Local HTTP server with the failure shapes the engine must survive. */
@@ -136,11 +148,10 @@ function startServer() {
       const count = stats.requests.filter((entry) => entry.path === '/trunc').length;
       if (count === 1) {
         res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': MP4.length });
-        // Half the body, whatever the fixture size is: the point is that the
-        // declared Content-Length is not what arrived, so the client must resume
-        // with a Range request instead of restarting. (The synthetic fixture is
-        // smaller than the captured clip this suite was written against, so the
-        // cut is proportional rather than a fixed byte count.)
+        // Truncate at half the real length, not a hardcoded byte count: the
+        // synthetic fixture is smaller than the captured media this test was
+        // written against, so a fixed 400000 sent the whole body and the resume
+        // path was never exercised (the test failed on "must carry a Range").
         res.write(MP4.subarray(0, Math.floor(MP4.length / 2)));
         setTimeout(() => res.destroy(), 20);
         return undefined;
@@ -223,10 +234,328 @@ await test('terminal: NOT_FOUND stops the chain and is not overwritten by a sibl
   assert.deepEqual(await schemaErrors('error', error), []);
 });
 
-await test('terminal: unsupported-platform 326 becomes INVALID_URL only for a supporting provider', async () => {
-  const { error } = await resolveChain({ url: 'https://x.com/0xKapri/status/2128999229636891005', replayFile: 'fixtures/raw/neg_invalid_xdown.json' });
+await test('326: on a host the provider covers, the link is a terminal INVALID_URL', async () => {
+  // History of this test, kept because the mistake is the point: the previous
+  // version passed `https://x.com/…` to the chain but replayed a snapshot whose
+  // own `request.url` was the literal `"this is not a url"`. `resolveFromSnapshot`
+  // uses the SNAPSHOT's url, so "for a supporting provider" was never true — it
+  // only proved that replay mapped 326 to INVALID_URL unconditionally. It went
+  // green for years' worth of the wrong reason.
+  //
+  // The fix is not a different assertion but a different input: the premise
+  // ("this host belongs to this provider") now has to exist in the data, and is
+  // asserted below before anything else runs.
+  const fixture = loadRawSnapshot('neg_own_host_malformed_326.json');
+
+  assert.equal(new URL(fixture.request.url).hostname, 'x.com', 'the premise must live in the data');
+  assert.equal(fixture.platform, 'x');
+  assert.equal(fixture.upstream_json.statusCode, 326);
+  assert.equal(fixture.expect_outcome, 'INVALID_URL');
+  // x.com is xdown's declared coverage (CONTRACT §6.4.2), so a 326 here means
+  // "this is my platform and I will not take this link" — a terminal verdict.
+  assert.match(String(fixture.request.transport), /xdown\.app/);
+
+  const { ok, error } = await resolveChain({
+    url: fixture.request.url,
+    replayFile: 'fixtures/raw/neg_own_host_malformed_326.json',
+  });
+  assert.equal(ok, false);
   assert.equal(error.error.code, 'INVALID_URL');
-  assert.equal(error.error.retryable, false);
+  assert.equal(error.error.retryable, false, 'INVALID_URL is terminal: re-running cannot help');
+  const row = error.attempts.find((attempt) => attempt.provider === 'xdown.api/ajaxSearch');
+  assert.equal(row?.outcome, 'error');
+  assert.equal(row?.error_code, 'INVALID_URL');
+  assert.deepEqual(await schemaErrors('error', error), []);
+});
+
+await test('326: a host-less input is skipped, never a terminal INVALID_URL', async () => {
+  // CONTRACT §3.4.1.1: the coverage rule needs a host as evidence. With no host
+  // there is no evidence of "wrong site" — and none of "my site, malformed"
+  // either, so a terminal code must not be invented.
+  //
+  // This is a DIFFERENT question from the test above, not a variant of it, so it
+  // is a separate test: same number (326), same mapper, opposite verdict.
+  const fixture = loadRawSnapshot('neg_invalid_xdown.json');
+
+  assert.throws(() => new URL(fixture.request.url), 'the fixture must carry a genuinely host-less input');
+  assert.equal(fixture.request.url, 'this is not a url');
+  assert.equal(fixture.upstream_json.statusCode, 326);
+  assert.equal(fixture.expect_outcome, 'skipped');
+
+  const { ok, error } = await resolveChain({
+    url: fixture.request.url,
+    replayFile: 'fixtures/raw/neg_invalid_xdown.json',
+    deps: {
+      // Make P1 reachable: it is the last resort for a non-P1 host (§6.4.1), and
+      // only asked when P2 could not even run.
+      ytdlp: async () => ({ status: 'skipped', reason: 'not_installed', code: null, hint: 'ytdlp_not_installed', message: 'no interpreter' }),
+    },
+  });
+  assert.equal(ok, false);
+  assert.notEqual(error.error.code, 'INVALID_URL', 'no host means no evidence for a terminal verdict');
+  assert.equal(error.error.code, 'EXTRACTION_FAILED');
+  assert.equal(error.error.retryable, true);
+  const row = error.attempts.find((attempt) => attempt.provider === 'xdown.api/ajaxSearch');
+  assert.equal(row?.outcome, 'skipped');
+  // A skip carries no code, so it can never be mistaken for a verdict.
+  assert.equal(row?.error_code, null);
+  assert.deepEqual(await schemaErrors('error', error), []);
+});
+
+await test('326: "covered host" and "no host" are different questions, not one rule', async () => {
+  // The two tests above could both be satisfied by a single blunter rule that
+  // happened to read the same way. This one exists to make that impossible: it
+  // runs both inputs through the same chain and requires the verdicts to differ
+  // on BOTH axes (code and retryability), so collapsing them — in either
+  // direction — fails here even if it somehow kept each test individually green.
+  const covered = await resolveChain({
+    url: 'https://x.com/foo',
+    replayFile: 'fixtures/raw/neg_own_host_malformed_326.json',
+  });
+  const noHost = await resolveChain({
+    url: 'this is not a url',
+    replayFile: 'fixtures/raw/neg_invalid_xdown.json',
+    deps: {
+      ytdlp: async () => ({ status: 'skipped', reason: 'not_installed', code: null, hint: 'ytdlp_not_installed', message: 'no interpreter' }),
+    },
+  });
+
+  assert.equal(covered.error.error.code, 'INVALID_URL');
+  assert.equal(noHost.error.error.code, 'EXTRACTION_FAILED');
+  assert.notEqual(covered.error.error.code, noHost.error.error.code, 'one rule for both would erase the distinction §3.4.1.1 draws');
+  assert.equal(covered.error.error.retryable, false);
+  assert.equal(noHost.error.error.retryable, true);
+  assert.notEqual(covered.error.error.retryable, noHost.error.error.retryable, 'terminal vs retryable is the user-visible consequence');
+});
+
+// ---- §3.4.1 : 326 is judged by host coverage, never by `p` -------------------
+//
+// These tests exist because the judgement is INHERITED: the plugin owns no parser
+// and asks `tools/probe/lib/errors.mjs` for it (`probe-bridge.probeErrorRules()`).
+// Inheritance is good and it is also invisible — nothing in the plugin would fail
+// if the shared predicate silently reverted to "326 means invalid link". The tests
+// below are that assertion.
+
+/**
+ * A plugin-local fixture. Used only for shapes the shared corpus has no
+ * equivalent for — currently just the measured "wrong `p`" case, which the
+ * contract records in prose but `fixtures/raw/` does not carry as a snapshot.
+ *
+ * @param {string} name
+ */
+function load326Fixture(name) {
+  return JSON.parse(fs.readFileSync(path.join(HERE, 'fixtures', name), 'utf8'));
+}
+
+/**
+ * A snapshot from the SHARED corpus (`fixtures/raw/`).
+ *
+ * Preferred over a plugin-local copy wherever one exists: the shared file is what
+ * `tools/probe/validate.mjs` gates (`declare-outcome`, `replay-outcome`,
+ * `no-host-boundary`), so it is the one that stays honest. Two hand-kept copies of
+ * the same 326 shape drift; one shared file plus one gate does not.
+ *
+ * @param {string} name
+ */
+function loadRawSnapshot(name) {
+  return JSON.parse(fs.readFileSync(path.join(FIXTURES_DIR, 'raw', name), 'utf8'));
+}
+
+/**
+ * Map a shared snapshot onto the `{provider, source_url, upstream_json}` shape
+ * `probeEnvelopeFrom326` expects. The provider is derived the same way the replay
+ * path derives it — from the recorded transport host — so the test and the
+ * reference implementation cannot disagree about who was asked.
+ *
+ * @param {any} snapshot
+ */
+function snapshotAsProviderFixture(snapshot) {
+  const transport = String(snapshot.request?.transport ?? '');
+  const host = transport.match(/https:\/\/([^/\s]+)/)?.[1] ?? '';
+  const provider = host.includes('xdown')
+    ? 'xdown.api/ajaxSearch'
+    : host.includes('tikvideo')
+      ? 'tikvideo.api/ajaxSearch'
+      : '';
+  return { provider, source_url: snapshot.request?.url ?? '', upstream_json: snapshot.upstream_json };
+}
+
+/**
+ * Reproduce what the shared **live** loop (`tools/probe/resolve.mjs:266-296`)
+ * makes of a 326 body: with the real predicate (`isUnsupportedPlatform`), the
+ * real mapper (`fromUpstreamBody`) and the real envelope builder (`buildError`).
+ *
+ * Only the two-line branch is mirrored here — a skipped row (which deliberately
+ * sets **no** `lastError`) and an error row. Every decision is imported, so a
+ * change in the shared layer reaches these tests.
+ *
+ * Scope: this drives the decision the *live* path makes. The `--replay` path
+ * (`resolveFromSnapshot`) is separate code and does not apply §3.4.1 yet; that
+ * gap is recorded in the task report rather than pinned here as if it were right.
+ *
+ * @param {any} fixture
+ */
+async function probeEnvelopeFrom326(fixture) {
+  const { isUnsupportedPlatform, fromUpstreamBody, buildError } = await probeErrorRules();
+  const { detectPlatform } = await loadProbeLib('lib/derive.mjs');
+  const sourceUrl = fixture.source_url;
+  const providerId = fixture.provider;
+  const platform = detectPlatform(sourceUrl);
+  const base = { provider: providerId, host: 'xdown.app', endpoint: '/api/ajaxSearch' };
+  const body = fixture.upstream_json;
+
+  if (isUnsupportedPlatform(body, { providerId, sourceUrl })) {
+    // "wrong site": record the skip, keep escalating, set NO lastError.
+    return {
+      ok: false,
+      error: buildError({
+        sourceUrl,
+        code: 'EXTRACTION_FAILED',
+        message: `all providers failed for ${platform}`,
+        hint: null,
+        details: { platform },
+        attempts: [
+          {
+            ...base,
+            outcome: 'skipped',
+            error_code: null,
+            elapsed_ms: 3,
+            snapshot_ref: null,
+            note: `does not cover platform "${platform}" (answered 326)`,
+          },
+        ],
+      }),
+    };
+  }
+
+  // "my platform, but it will not take this link" → INVALID_URL (terminal).
+  const upstreamError = fromUpstreamBody(body);
+  return {
+    ok: false,
+    error: buildError({
+      sourceUrl,
+      code: upstreamError.code,
+      message: upstreamError.upstream_msg,
+      hint: upstreamError.hint,
+      details: {},
+      attempts: [
+        { ...base, outcome: 'error', error_code: upstreamError.code, elapsed_ms: 3, snapshot_ref: null, note: upstreamError.upstream_msg },
+      ],
+    }),
+  };
+}
+
+await test('326: a YouTube Shorts link is skipped by P1, never INVALID_URL', async () => {
+  // Shared corpus, not a plugin-local copy: prober promoted this exact shape to
+  // `fixtures/raw/neg_unsupported_no_p.json`, and `validate.mjs` gates it there.
+  const snapshot = loadRawSnapshot('neg_unsupported_no_p.json');
+  const fixture = snapshotAsProviderFixture(snapshot);
+  assert.equal(fixture.provider, 'xdown.api/ajaxSearch');
+  assert.equal(new URL(fixture.source_url).hostname, 'youtube.com');
+  // The fixture must keep exercising the shape the OLD rule got wrong: `p` absent.
+  assert.equal('p' in fixture.upstream_json, false, 'this fixture must stay p-less');
+  assert.equal(fixture.upstream_json.statusCode, 326);
+  assert.equal(snapshot.expect_outcome, 'skipped');
+
+  // yt-dlp cannot run, so P1 is consulted even though it does not cover YouTube
+  // (§6.4.1: P1 is the last resort when P2 is unavailable).
+  const { ok, error } = await resolveChain({
+    url: fixture.source_url,
+    deps: {
+      ytdlp: async () => ({ status: 'skipped', reason: 'not_installed', code: null, hint: 'ytdlp_not_installed', message: 'no interpreter' }),
+      probe: async () => probeEnvelopeFrom326(fixture),
+      native: async () => {
+        throw new Error('P3 must not be attempted for a youtube host');
+      },
+    },
+  });
+
+  assert.equal(ok, false);
+  // The reported bug: a legal link told it was "not a valid URL", with the
+  // upstream's "Enter the Twitter url" prose leaking into the message.
+  assert.notEqual(error.error.code, 'INVALID_URL', '326 for a host P1 does not cover is "wrong site", not "bad link"');
+  assert.equal(error.error.retryable, true, 'the link is fine; a later provider may still resolve it');
+  assert.equal(error.error.details.p1_code, 'EXTRACTION_FAILED');
+
+  const p1Row = error.attempts.find((attempt) => attempt.provider === 'xdown.api/ajaxSearch');
+  assert.equal(p1Row?.outcome, 'skipped');
+  // A skip carries no code, so it can never become a terminal verdict.
+  assert.equal(p1Row?.error_code, null);
+  assert.deepEqual(await schemaErrors('error', error), []);
+});
+
+await test('326: `p` is recorded but never read — a wrong p changes nothing', async () => {
+  const fixture = load326Fixture('p1_326_instagram_wrong_p.json');
+  // Upstream really does answer `p: "twitter"` for an Instagram link (measured
+  // 2026-12-10). If the verdict keyed on `p` at all, this would read as INVALID_URL.
+  assert.equal(fixture.upstream_json.p, 'twitter');
+  assert.equal(fixture.expect_verdict, 'skipped');
+
+  const { isUnsupportedPlatform } = await probeErrorRules();
+  const ctx = { providerId: fixture.provider, sourceUrl: fixture.source_url };
+  assert.equal(isUnsupportedPlatform(fixture.upstream_json, ctx), true);
+
+  // Whatever `p` says — absent, null, the wrong platform, empty, absurd — the
+  // verdict is the same. `p` is a site's own remark, not an ownership signal.
+  for (const p of [undefined, null, 'twitter', 'vimeo', 'douyin', '', 42]) {
+    const body = { ...fixture.upstream_json };
+    if (p === undefined) delete body.p;
+    else body.p = p;
+    assert.equal(isUnsupportedPlatform(body, ctx), true, `p=${JSON.stringify(p)} must not change the verdict`);
+  }
+
+  const { ok, error } = await resolveChain({
+    url: fixture.source_url,
+    deps: {
+      ytdlp: async () => ({ status: 'skipped', reason: 'not_installed', code: null, hint: 'ytdlp_not_installed', message: 'no interpreter' }),
+      probe: async () => probeEnvelopeFrom326(fixture),
+      native: async () => {
+        throw new Error('P3 must not be attempted for an instagram host');
+      },
+    },
+  });
+  assert.equal(ok, false);
+  assert.notEqual(error.error.code, 'INVALID_URL');
+  assert.equal(error.error.retryable, true);
+});
+
+await test('326: own-host + malformed stays INVALID_URL (coverage decides, not the number)', async () => {
+  // Shared corpus again — the plugin-local twin of this snapshot was deleted once
+  // `fixtures/raw/neg_own_host_malformed_326.json` existed, so there is exactly
+  // one copy of the shape.
+  const fixture = snapshotAsProviderFixture(loadRawSnapshot('neg_own_host_malformed_326.json'));
+  const { isUnsupportedPlatform, fromUpstreamBody } = await probeErrorRules();
+  const covers = { providerId: 'xdown.api/ajaxSearch', sourceUrl: fixture.source_url };
+
+  // x.com is xdown's own coverage (§6.4.2) → "my platform, but not this link".
+  assert.equal(isUnsupportedPlatform(fixture.upstream_json, covers), false);
+  assert.equal(fromUpstreamBody(fixture.upstream_json).code, 'INVALID_URL');
+
+  // The discriminative pair: the SAME host and the SAME body, one provider over.
+  // tikvideo does not cover x.com, so for it the identical 326 is a skip. If the
+  // implementation ever regressed to the rejected "326 is always skipped" rule,
+  // the first assertion fails; if it regressed to "326 is always invalid", this
+  // one fails. Together they pin coverage, not the number.
+  assert.equal(
+    isUnsupportedPlatform(fixture.upstream_json, { providerId: 'tikvideo.api/ajaxSearch', sourceUrl: fixture.source_url }),
+    true,
+  );
+
+  const { ok, error } = await resolveChain({
+    url: fixture.source_url,
+    deps: {
+      probe: async () => probeEnvelopeFrom326(fixture),
+      ytdlp: async () => {
+        throw new Error('a terminal P1 verdict must stop the chain before P2');
+      },
+      native: async () => {
+        throw new Error('and before P3');
+      },
+    },
+  });
+  assert.equal(ok, false);
+  assert.equal(error.error.code, 'INVALID_URL');
+  assert.equal(error.error.retryable, false, 'INVALID_URL is terminal: re-running cannot help');
   assert.deepEqual(await schemaErrors('error', error), []);
 });
 
@@ -296,10 +625,11 @@ await test('P2 unavailable: a missing interpreter is a skip, never NETWORK_UNREA
 await test('chain order: P1 platforms keep the site API first, every other host puts yt-dlp first', async () => {
   const { chainOrder, P1_PLATFORMS } = await import('../src/chain.mjs');
   assert.deepEqual(P1_PLATFORMS, ['x', 'douyin', 'tiktok']);
-  // Why this matters: both P1 sites answer 326 ("belongs to Twitter, use
-  // xdown.app") for hosts they do not cover, which maps to a *terminal*
-  // INVALID_URL. Asking them first for a YouTube link spends a request and
-  // produces a verdict about the wrong thing.
+  // Why this matters: the two P1 sites only cover x/douyin/tiktok (§6.4.2), so
+  // for any other host they answer 326 "belongs to Twitter, use xdown.app".
+  // Since §3.4.1 that is a *skip*, not a verdict — but it is still a request
+  // spent on a site that cannot help. The 326 verdict itself is pinned by the
+  // `326:` tests above.
   for (const platform of ['x', 'douyin', 'tiktok']) {
     assert.deepEqual(chainOrder(platform), ['p1', 'p2', 'p3'], `${platform} must keep P1 first`);
   }
@@ -593,6 +923,156 @@ await test('P2 download: a nonzero exit maps to a contract code, never a throw',
   assert.equal(out.hint, 'ytdlp_unsupported_site');
 });
 
+// ---- P2 assembly: the success path, end to end -------------------------------
+//
+// `mapYtDlpVideo` was unit-tested, but the function that actually *uses* it —
+// `ytDlpResolve` — was only ever run on its failure branches (bogus interpreter,
+// timed out, unsupported site). The assembly from JSON to a ResolveResult, and
+// `validId()` with it, had never executed. This is the case where a defect does
+// not raise: it silently yields zero assets and the caller reports "nothing to
+// download", which reads like a problem with the link.
+await test('P2 success: ytDlpResolve assembles a schema-valid ResolveResult', async () => {
+  const { ytDlpResolve } = await import('../src/providers/p2.mjs');
+  const dump = JSON.parse(fs.readFileSync(path.join(HERE, 'fixtures', 'p2_yt_dlp.json'), 'utf8'));
+
+  /** @type {{command: string, args: string[]}|null} */
+  let seen = null;
+  const out = await ytDlpResolve({
+    url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    python: 'stub-python',
+    // The seam `ytDlpDownload` already had. The point is not to stub the JSON —
+    // the fixture above is that — but to make the ASSEMBLY reachable at all.
+    run: async (command, args) => {
+      seen = { command, args };
+      return { code: 0, signal: null, stdout: JSON.stringify(dump), stderr: '', elapsedMs: 7, timedOut: false };
+    },
+  });
+
+  assert.equal(out.status, 'ok');
+  assert.equal(seen?.command, 'stub-python');
+  assert.ok(seen?.args.includes('-J'), 'the probe must ask yt-dlp for JSON');
+
+  const result = out.result;
+  assert.equal(result.provider, 'yt-dlp');
+  assert.equal(result.platform, 'unknown', 'a YouTube link is not one of the contract platforms');
+  // validId() ran and accepted a legal id — it returns null for anything that
+  // cannot be a filename component, so this doubles as its positive case.
+  assert.equal(result.id, dump.id);
+
+  // The fixture has 4 formats: 720p, 576p, an m4a audio track, and an m3u8
+  // rendition. The segmented one is refused rather than stitched (CONTRACT §5).
+  assert.equal(result.assets.length, 3);
+  assert.deepEqual(result.assets.map((asset) => asset.ext).sort(), ['m4a', 'mp4', 'mp4']);
+
+  // Contract `quality` is the frame SHORT side, so 720x1280 -> 720 and
+  // 576x1024 -> 576. The audio track has no geometry and must say so.
+  const videoQualities = result.assets
+    .filter((asset) => asset.ext === 'mp4')
+    .map((asset) => asset.quality)
+    .sort((a, b) => Number(a) - Number(b));
+  assert.deepEqual(videoQualities, [576, 720]);
+  const audio = result.assets.find((asset) => asset.ext === 'm4a');
+  assert.equal(audio?.quality, null);
+  assert.equal(audio?.quality_source, 'not_applicable');
+
+  // The chain reads provider_chain to prove P2 actually answered.
+  assert.ok(result.provider_chain.some((attempt) => attempt.provider === 'yt-dlp' && attempt.outcome === 'ok'));
+  assert.deepEqual(await schemaErrors('result', result), []);
+});
+
+await test('P2 success: an id that cannot be a filename component becomes null, not a path', async () => {
+  // validId() is the guard between "upstream said id" and "we use it in a path".
+  // Its rejection branch had never run either, and getting it wrong is a traversal.
+  const { ytDlpResolve } = await import('../src/providers/p2.mjs');
+  const dump = JSON.parse(fs.readFileSync(path.join(HERE, 'fixtures', 'p2_yt_dlp.json'), 'utf8'));
+
+  for (const badId of ['../etc/passwd', 'a/b', 'a b', '', 'x'.repeat(65)]) {
+    const dirty = { ...dump, id: badId };
+    const out = await ytDlpResolve({
+      url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      python: 'stub-python',
+      run: async () => ({ code: 0, signal: null, stdout: JSON.stringify(dirty), stderr: '', elapsedMs: 1, timedOut: false }),
+    });
+    assert.equal(out.status, 'ok', `id ${JSON.stringify(badId)} must not fail the resolve`);
+    assert.equal(out.result.id, null, `id ${JSON.stringify(badId)} must not survive into a filename`);
+  }
+
+  // And a legal one does survive, so the guard is not simply "always null".
+  const good = await ytDlpResolve({
+    url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    python: 'stub-python',
+    run: async () => ({ code: 0, signal: null, stdout: JSON.stringify({ ...dump, id: 'Abc_123-xyz' }), stderr: '', elapsedMs: 1, timedOut: false }),
+  });
+  assert.equal(good.result.id, 'Abc_123-xyz');
+});
+
+// ---- exec: the timeout path, with a real child -------------------------------
+//
+// Everything before this exercised `timedOut: true` by *stubbing* it, which
+// proves nothing about the timer or the kill. A real child, a real timer, and a
+// pid liveness probe are the only way to know "we killed it" is true.
+await test('exec: a real child is killed on timeout, not merely marked', async () => {
+  const { runCaptured } = await import('../src/exec.mjs');
+  const dir = tmpdir('exec-timeout');
+  const pidFile = path.join(dir, 'pid.txt');
+  const marker = path.join(dir, 'still-alive.txt');
+
+  // The child records its pid, then writes a marker at 1.5 s, then idles for 60 s.
+  // If the kill were skipped, the marker would appear and the run would take 60 s.
+  const script = [
+    "const fs = require('node:fs');",
+    `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+    `setTimeout(() => fs.writeFileSync(${JSON.stringify(marker)}, 'alive'), 1500);`,
+    'setTimeout(() => {}, 60000);',
+  ].join('');
+
+  const started = Date.now();
+  const out = await runCaptured(process.execPath, ['-e', script], { timeoutMs: 700 });
+  const elapsed = Date.now() - started;
+
+  assert.equal(out.timedOut, true);
+  assert.equal(out.signal, 'SIGKILL', 'a timeout must kill, and say how');
+  assert.equal(out.code, null);
+  // Proof #1 that we did not wait for the child.
+  assert.ok(elapsed < 15000, `must return shortly after the 700 ms budget, took ${elapsed} ms`);
+
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  assert.ok(pid > 0, 'the child must have recorded its pid');
+  // Proof #2: signal 0 is a liveness probe; ESRCH means the pid is gone.
+  assert.throws(
+    () => process.kill(pid, 0),
+    (error) => /** @type {NodeJS.ErrnoException} */ (error).code === 'ESRCH',
+    `the child (pid ${pid}) survived the timeout`,
+  );
+
+  // Proof #3: the "still alive at 1.5 s" marker must never be written.
+  await new Promise((resolve) => setTimeout(resolve, 2000));
+  assert.equal(fs.existsSync(marker), false, 'the child kept running after the timeout');
+});
+
+await test('exec: killQuietly terminates a live child and never throws on nothing', async () => {
+  const { killQuietly } = await import('../src/exec.mjs');
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', windowsHide: true });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const pid = /** @type {number} */ (child.pid);
+
+  // Alive before, dead after — otherwise this asserts nothing.
+  assert.doesNotThrow(() => process.kill(pid, 0), 'the child should be alive before the kill');
+  killQuietly(child);
+  await new Promise((resolve) => child.on('close', resolve));
+
+  assert.throws(
+    () => process.kill(pid, 0),
+    (error) => /** @type {NodeJS.ErrnoException} */ (error).code === 'ESRCH',
+    `killQuietly left pid ${pid} running`,
+  );
+
+  // Its whole contract: best effort, never throws — it runs on failure paths.
+  for (const nothing of [null, undefined, {}, { kill: () => { throw new Error('boom'); } }]) {
+    assert.doesNotThrow(() => killQuietly(/** @type {any} */ (nothing)));
+  }
+});
+
 // ---- P3 / engine / orchestration --------------------------------------------
 await test('P3 shape: douyin _ROUTER_DATA decodes entities and yields width/height evidence', async () => {
   const html = fs.readFileSync(path.join(HERE, 'fixtures', 'p3_douyin_page.html'), 'utf8');
@@ -663,6 +1143,198 @@ await test('P3 refuses a login wall instead of inventing media', async () => {
   } finally {
     await new Promise((done) => wall.close(done));
   }
+});
+
+// ---- §5.4 group / role ------------------------------------------------------
+//
+// The gallery branch had no fixture at all before this, so it was dead code in
+// every run — which is how a hard-coded `ext: 'jpg'` outlived a site that serves
+// .webp. Everything below exists to keep that branch executed.
+await test('P3 gallery: the images[] branch runs, keeps real extensions, one group each', async () => {
+  const douyinGallery = fs.readFileSync(path.join(HERE, 'fixtures', 'p3_douyin_gallery_page.html'), 'utf8');
+  const pageServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(douyinGallery);
+  });
+  await new Promise((resolve) => pageServer.listen(0, '127.0.0.1', resolve));
+  const port = pageServer.address().port;
+  try {
+    const out = await nativeResolve({ url: `http://127.0.0.1:${port}/note/7351234567890123456`, platform: 'douyin', timeoutMs: 5000, allowPrivateHosts: true });
+    assert.equal(out.ok, true, JSON.stringify(out).slice(0, 400));
+
+    const assets = out.result.assets;
+    assert.equal(assets.length, 4, 'all four gallery pictures must be assets, none dropped as a "cover"');
+
+    // The old hard-coded 'jpg' would label every one of these jpg. The real URLs
+    // carry webp/webp/jpeg/jpg; jpeg canonicalises to jpg.
+    assert.deepEqual(assets.map((asset) => asset.ext), ['webp', 'webp', 'jpg', 'jpg']);
+
+    // A pure gallery has no subject, so the cover URL (the first picture) is
+    // content like any other — every picture is downloadable.
+    assert.ok(assets.every((asset) => asset.role !== 'cover'), 'a gallery must have no role=cover asset');
+    assert.equal(assets.filter((asset) => asset.ext === 'webp').length, 2);
+
+    // Independent resources ⇒ distinct contiguous groups from 0. Group 0 is the
+    // schema default, so it is omitted; the rest are written.
+    assert.deepEqual(assets.map((asset) => asset.group ?? 0), [0, 1, 2, 3]);
+    assert.deepEqual(await schemaErrors('result', out.result), []);
+  } finally {
+    await new Promise((done) => pageServer.close(done));
+  }
+});
+
+await test('P3 gallery: the cover URL being a picture does NOT make that picture a preview', async () => {
+  // The regression this pins: `cover` for a pure gallery is the page's first
+  // <img>, i.e. picture #1 itself. A rule of "same URL as cover ⇒ role=cover"
+  // would hide picture #1 from download — turning "can only download the first
+  // image" into "can only download the second, the first is gone".
+  const douyinGallery = fs.readFileSync(path.join(HERE, 'fixtures', 'p3_douyin_gallery_page.html'), 'utf8');
+  const pageServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(douyinGallery);
+  });
+  await new Promise((resolve) => pageServer.listen(0, '127.0.0.1', resolve));
+  const port = pageServer.address().port;
+  try {
+    const out = await nativeResolve({ url: `http://127.0.0.1:${port}/note/7351234567890123456`, platform: 'douyin', timeoutMs: 5000, allowPrivateHosts: true });
+    assert.equal(out.ok, true);
+    const { cover, assets } = out.result;
+    assert.ok(cover, 'the fixture must have a cover for this test to mean anything');
+    // The premise: the cover IS one of the assets — byte-identical.
+    const matching = assets.filter((asset) => asset.source_url === cover);
+    assert.equal(matching.length, 1, 'the fixture must make exactly one asset share the cover URL');
+    // …and it is still downloadable content, not a preview slot.
+    assert.notEqual(matching[0].role, 'cover');
+    assert.equal(selectDownloadable(assets).length, assets.length, 'every picture must remain downloadable');
+  } finally {
+    await new Promise((done) => pageServer.close(done));
+  }
+});
+
+await test('§5.4 role: a cover needs a non-picture subject, not just a matching URL', async () => {
+  // Both halves in one place, on hand-built asset lists, so the rule itself is
+  // pinned independently of any provider.
+  const { assignGroupsAndRoles } = await import('../src/assemble.mjs');
+  /** @type {(ext: string, url: string, origin?: string) => any} */
+  const asset = (ext, url, origin) => ({ ext, source_url: url, label: 'x', labels: ['x'], ...(origin ? { _origin: origin } : {}) });
+
+  // (a) video + its thumbnail: the thumbnail IS a preview slot.
+  const withSubject = [
+    asset('mp4', 'https://v/a.mp4', 'rendition'),
+    asset('mp4', 'https://v/b.mp4', 'rendition'),
+    asset('jpg', 'https://v/thumb.jpg', 'photo'),
+  ];
+  assignGroupsAndRoles(withSubject, { cover: 'https://v/thumb.jpg', origins: new Map(withSubject.map((a) => [a, a._origin])) });
+  assert.equal(withSubject[2].role, 'cover');
+  assert.equal(withSubject[0].role, undefined, 'renditions stay "main"');
+  assert.equal(withSubject[0].group ?? 0, 0);
+  assert.equal(withSubject[2].group ?? 0, 0, 'a cover follows its resource, it is not its own group');
+
+  // (b) pure gallery: the same URL match must NOT produce a cover.
+  const noSubject = [
+    asset('webp', 'https://p/0.webp', 'photo'),
+    asset('webp', 'https://p/1.webp', 'photo'),
+  ];
+  assignGroupsAndRoles(noSubject, { cover: 'https://p/0.webp', origins: new Map(noSubject.map((a) => [a, a._origin])) });
+  assert.equal(noSubject[0].role, undefined, 'no subject ⇒ no cover, or the user loses picture #1');
+  assert.deepEqual(noSubject.map((a) => a.group ?? 0), [0, 1]);
+
+  // (c) the comparison is byte-identical, never a label: same picture, different
+  // URL spelling ⇒ not a cover.
+  const lookalike = [
+    asset('mp4', 'https://v/a.mp4', 'rendition'),
+    asset('jpg', 'https://v/thumb.jpg?x=1', 'photo'),
+  ];
+  assignGroupsAndRoles(lookalike, { cover: 'https://v/thumb.jpg', origins: new Map(lookalike.map((a) => [a, a._origin])) });
+  assert.notEqual(lookalike[1].role, 'cover');
+
+  // (d) mixed post (video renditions + cover + 3 pictures): the cover keeps the
+  // subject's group without consuming a number, so the remaining pictures must
+  // still come out contiguous from 1 — not 1,3,4.
+  const mixed = [
+    asset('mp4', 'https://v/1080.mp4', 'rendition'),
+    asset('mp4', 'https://v/720.mp4', 'rendition'),
+    asset('webp', 'https://p/cover.webp', 'photo'),
+    asset('webp', 'https://p/1.webp', 'photo'),
+    asset('jpg', 'https://p/2.jpg', 'photo'),
+  ];
+  assignGroupsAndRoles(mixed, { cover: 'https://p/cover.webp', origins: new Map(mixed.map((a) => [a, a._origin])) });
+  assert.equal(mixed[2].role, 'cover');
+  assert.deepEqual(mixed.map((a) => a.group ?? 0), [0, 0, 0, 1, 2], 'groups must stay contiguous after the cover takes a slot');
+});
+
+await test('§5.4 group: a single resource writes no group/role at all (no diff churn)', async () => {
+  const { assignGroupsAndRoles } = await import('../src/assemble.mjs');
+  const assets = [
+    { ext: 'mp4', source_url: 'https://v/a.mp4', label: 'a', labels: ['a'] },
+    { ext: 'mp4', source_url: 'https://v/b.mp4', label: 'b', labels: ['b'] },
+    { ext: 'm4a', source_url: 'https://v/c.m4a', label: 'c', labels: ['c'] },
+  ];
+  assignGroupsAndRoles(assets, { cover: null });
+  for (const a of assets) {
+    assert.equal('group' in a, false, 'one resource ⇒ group is the default, so it must be absent');
+    assert.equal('role' in a, false, 'one resource ⇒ role is the main default, so it must be absent');
+  }
+});
+
+await test('§5.4 group: P2\'s audio track shares the video\'s group (mutually substitutable)', async () => {
+  const { ytDlpResolve } = await import('../src/providers/p2.mjs');
+  const dump = JSON.parse(fs.readFileSync(path.join(HERE, 'fixtures', 'p2_yt_dlp.json'), 'utf8'));
+  const out = await ytDlpResolve({
+    url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    python: 'stub-python',
+    run: async () => ({ code: 0, signal: null, stdout: JSON.stringify(dump), stderr: '', elapsedMs: 1, timedOut: false }),
+  });
+  assert.equal(out.status, 'ok');
+  // m4a is a rendition of the same video (§5.4.3), so nothing is grouped apart.
+  assert.ok(out.result.assets.some((asset) => asset.ext === 'm4a'));
+  assert.ok(out.result.assets.every((asset) => asset.group === undefined), 'P2 is one resource: no group written');
+});
+
+await test('§5.4: the real X gallery fixture has 2 downloadable pictures and no cover', async () => {
+  // The corpus that falsified the synthetic assumption (fixtures/positive/
+  // f_xgallery.real.json, captured from x.com/.../photo/2). Replayed through the
+  // real chain so the numbers below are the shipped behaviour, not a re-reading.
+  const fixture = JSON.parse(fs.readFileSync(path.join(FIXTURES_DIR, 'positive', 'f_xgallery.real.json'), 'utf8'));
+  assert.equal(fixture.assets.length, 2);
+  assert.equal(fixture.cover, fixture.assets[0].source_url, 'the real gallery cover points at picture #1');
+
+  const { result } = await resolveChain({ url: fixture.source_url, replayFile: 'fixtures/raw/f_xgallery_real_xdown.json' });
+  assert.equal(result.assets.length, 2);
+  assert.ok(result.assets.every((asset) => asset.role !== 'cover'), 'a 2-picture gallery must not hide one as a cover');
+  assert.equal(selectDownloadable(result.assets).length, 2, 'both pictures must be offered');
+  assert.deepEqual(result.assets.map((asset) => asset.group ?? 0), [0, 1]);
+  assert.equal(result.cover, result.assets[0].source_url);
+  assert.deepEqual(await schemaErrors('result', result), []);
+});
+
+await test('§5.4: the 4-picture gallery shape yields 4 separate groups and no cover', async () => {
+  // d_gallery.synthetic has no raw snapshot, so it cannot be replayed; its SHAPE
+  // is what this pins. It is synthetic and is labelled as such — it proves the
+  // grouping rule is implemented, not that the rule matches a real site.
+  const fixture = JSON.parse(fs.readFileSync(path.join(FIXTURES_DIR, 'positive', 'd_gallery.synthetic.json'), 'utf8'));
+  assert.equal(fixture.synthetic, true, 'do not let this read as real evidence');
+  const { assignGroupsAndRoles } = await import('../src/assemble.mjs');
+  const assets = fixture.assets.map((/** @type {any} */ a) => ({ ...a, _origin: 'photo' }));
+  const origins = new Map(assets.map((a) => [a, 'photo']));
+  assignGroupsAndRoles(assets, { cover: fixture.cover, origins });
+  assert.deepEqual(assets.map((a) => a.group ?? 0), [0, 1, 2, 3]);
+  assert.ok(assets.every((a) => a.role !== 'cover'));
+  assert.deepEqual(assets.map((a) => a.ext), ['webp', 'webp', 'jpg', 'jpg']);
+});
+
+await test('ext: read from the URL, never assumed', async () => {
+  const { extFromUrl } = await import('../src/providers/p3.mjs');
+  const rows = [
+    ['https://p/x~tplv-dy-3600.webp', 'webp'],
+    ['https://p/x~tplv-dy-3600.jpeg', 'jpg'], // canonical: one spelling per picture
+    ['https://p/x.jpg?tag=29&name=a.png', 'jpg'], // the query is not the path
+    ['https://p/x.mp4?ratio=720p', 'mp4'],
+    ['https://p/no-extension', 'jpg'], // fallback, caller-chosen
+    ['https://p/trailing.', 'jpg'],
+    ['not a url at all', 'jpg'],
+  ];
+  for (const [url, want] of rows) assert.equal(extFromUrl(url, 'jpg'), want, url);
 });
 
 // ---- download engine --------------------------------------------------------

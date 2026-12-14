@@ -135,6 +135,7 @@
     {
       "quality": null,
       "quality_source": "not_applicable",
+      "group": 1,
       "label": "Download MP3",
       "labels": [
         "Download MP3"

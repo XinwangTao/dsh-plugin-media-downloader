@@ -141,6 +141,28 @@ const outcome = await downloadOne({ url: shareText, quality: 'best', outDir: 'dl
 }
 ```
 
+多资源帖子（图集 / 视频+背景音乐）用 `group` 与 `role` 表达：
+
+```json
+"assets": [
+  { "quality": 720, "label": "Download MP4 [1]", "ext": "mp4", "source_url": "…" },
+  { "quality": 576, "label": "Download MP4 HD",  "ext": "mp4", "source_url": "…" },
+  { "label": "Download MP3", "ext": "mp3", "group": 1, "source_url": "…" }
+]
+```
+
+- **`group`**（默认 `0`，为 0 时**不写出**）：同一 `group` = 同一份内容的可选档位（挑一个），
+  不同 `group` = 彼此独立的资源（图集的每张图、独立背景音乐），各自都要给用户。
+- **`role`**（默认 `"main"`，为 `"main"` 时**不写出**）：`"cover"` 表示这是海报/缩略图，
+  不是可下载的档位。
+
+判定 `"cover"` 需要**两个**条件同时成立：`source_url` 与结果的 `cover` 完全相同，
+**且**该 `group` 内存在非画面主体（`mp4`/`webm`/`m4a`/`mp3`）。第二个条件不能省：
+纯图集没有视频缩略图，它的 `cover` 就是**第一张图本身**，只按「与 cover 同源」判定
+会把这张图移出下载列表，让两图帖子只剩一张——比原 bug 更糟。
+
+因为两者都有默认值且缺省即省略，单资源结果与 1.0.0 **逐字节相同**。
+
 ### 支持的平台与已知限制
 
 **平台**：X/Twitter、抖音（含 `v.douyin.com` 短链）、TikTok；其余站点由 P2 覆盖（取决于本机 yt-dlp 是否支持）。

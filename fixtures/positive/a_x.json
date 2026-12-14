@@ -173,6 +173,7 @@
     {
       "quality": null,
       "quality_source": "not_applicable",
+      "role": "cover",
       "label": "Download Photo",
       "labels": [
         "Download Photo"

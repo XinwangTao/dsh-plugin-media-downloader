@@ -1,0 +1,25 @@
+{
+  "_comment": [
+    "§3.4.1 判据的守门语料：326 且 **p 存在但取值错误**。",
+    "",
+    "Instagram 链接打到 xdown，上游却回 p=\"twitter\"——而该链接不属于 Twitter。",
+    "契约规定 p 永不参与判定（只在 note 里原样记录），所以判定必须是 skipped。",
+    "",
+    "来源：实测 2026-12-10，见 tools/probe/artifacts/baselines/statuscode-326-matrix.json。",
+    "instagram 链接在**两个站点**上都返回 p: \"twitter\"。这不是笔误，是站点的真实行为——",
+    "正因如此，p 既不能识别目标平台，也不能判断归属。",
+    "",
+    "同族语料：fixtures/raw/neg_unsupported_localized.json 用 p=\"twitter\" + 中文 msg，",
+    "钉住「msg 本地化也不影响判定」。这条钉的是「p 错也不影响判定」。"
+  ],
+  "provider": "xdown.api/ajaxSearch",
+  "source_url": "https://www.instagram.com/reel/C8xQv3PvXyZ/",
+  "expect_verdict": "skipped",
+  "http_status": 200,
+  "upstream_json": {
+    "status": "ok",
+    "statusCode": 326,
+    "p": "twitter",
+    "msg": "The link you want to download belongs to Twitter (X). Use xdown.app to download this content."
+  }
+}

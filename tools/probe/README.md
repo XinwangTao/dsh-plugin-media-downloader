@@ -106,6 +106,64 @@ tools/probe/lib/entities.mjs
 实测（2026-12-09）：只有上述 7 项、无 `.cache`、无 `plugins/`、无 `android-app/` 时，
 `crosscheck` 输出 `contract-reference 39/39 AGREE` + `plugin SKIP` + `android SKIP`，**exit 0**。
 
+### 语料文件的字节卫生（`byte-hygiene` 检查）
+
+**来历是一件真实事故**：某次反证实验**直接改了共享语料** `fixtures/input/21-*.json`，
+写成 CRLF。语义没变、所有门禁仍全绿，但字节级 SHA 变了
+（`B6F8D8C6…` → `92C3117A…`）。而当时 `fixtures/` **未被 git 跟踪**，没有纯净副本可还原。
+
+教训不是"小心点"，而是：**能被静默破坏的东西，必须有检查。**
+所以 `validate.mjs` 新增 `byte-hygiene` 类，对 `fixtures/**/*.json` 强制：
+
+| 规则 | 为什么 |
+|---|---|
+| 不得含 CR（统一 LF） | 跨平台 clone/编辑最容易漂移的一项 |
+| 不得有 UTF-8 BOM | Windows 工具默认加，且会让 `JSON.parse` 报莫名的 `unparseable` |
+| 必须以换行结尾 | 编辑器差异，`diff` 噪音来源 |
+
+对 `fixtures/input/` **再加一条**：必须等于规范序列化
+`JSON.stringify(doc, null, 2) + "\n"`。这批语料是脚本生成的，规范形态确定，因此
+**任何外部手改都会被立刻发现**——包括"语义没变、只是行尾不同"这种。
+
+实测四种事故形态全部 `exit=1` 且给出精确原因：CRLF / 缺末尾换行 / BOM / 紧凑单行。
+
+> 语料是**共享的事实基准**。做反证实验时先复制到临时目录再破坏；
+> 用破坏证据的方式去验证证据，风险不对等——一次越界就会让下游基于被污染的事实做判断。
+
+**给 t9 的 `.gitattributes`**（实测有效，见下）：
+
+```gitattributes
+* text=auto eol=lf
+fixtures/** text eol=lf
+contracts/** text eol=lf
+*.json text eol=lf
+```
+
+**实测（2026-12-09，本机 Windows + git）—— 三组对照：**
+
+| 场景 | 结果 |
+|---|---|
+| 有 `.gitattributes` + `core.autocrlf=true` 克隆 | **纯 LF（CR=0）** ✅ —— `.gitattributes` 压得住 `core.autocrlf` |
+| **无** `.gitattributes` + `core.autocrlf=true` 克隆 | **CRLF（CR=3）** ❌ —— 这就是 `04` 那类事故的重现路径 |
+| 提交时工作区是 CRLF（有 `.gitattributes`） | 索引 `i/lf`（仓库内正确），但**工作区仍 `w/crlf`** ⚠️ |
+
+**结论：`.gitattributes` 是必需的，且对"克隆侧"充分。** 但有一个残余：
+
+> **贡献者本地编辑并提交 CRLF 时，仓库内的形态是对的（`i/lf`），但他自己的工作区仍是 `w/crlf`。**
+> 此时本地跑 `byte-hygiene` 会**变红**（假红——仓库没问题）。
+
+实测的补救路径：
+
+| 命令 | 是否有效 |
+|---|---|
+| `git reset --hard` | ✅ 有效 |
+| 删除文件后 `git checkout -- <file>` | ✅ 有效 |
+| `git checkout -- <file>`（单独，不先删） | ❌ **无效**，git 认为工作区已是最新，不重写 |
+| `git add --renormalize .` + `git checkout -- .` | ❌ **无效** |
+
+**在 CI 里跑 `byte-hygiene` 是安全的**：CI 每次都是全新 clone，实测克隆出来必为纯 LF。
+所以假红只会发生在本地已提交 CRLF 的开发者身上，报错信息里已给出上面两条有效命令。
+
 `fixtures/` 自包含：所有 `snapshot_ref` 都指向 `fixtures/raw/`，无绝对路径、无 `..` 越界。
 `contracts/` 不引用 `plugins/` 或 `android-app/`。
 `fixtures/measurements.json` 里的 `local_file` 指向一个 mp4，但**没有任何门禁读它**（只校验 JSON 结构），可安全排除。

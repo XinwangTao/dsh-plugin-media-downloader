@@ -1,7 +1,7 @@
 {
   "schema_version": "resolve-error/v1",
   "ok": false,
-  "source_url": "this is not a url",
+  "source_url": "https://x.com/foo",
   "failure_stage": "resolve",
   "error": {
     "code": "INVALID_URL",
@@ -9,7 +9,7 @@
     "retryable": false,
     "hint": "not_a_supported_link",
     "details": {
-      "replay_of": "fixtures/raw/neg_invalid_xdown.json",
+      "replay_of": "fixtures/raw/neg_own_host_malformed_326.json",
       "upstream_status_code": 326
     }
   },
@@ -21,7 +21,7 @@
       "outcome": "error",
       "error_code": "INVALID_URL",
       "elapsed_ms": null,
-      "snapshot_ref": "fixtures/raw/neg_invalid_xdown.json"
+      "snapshot_ref": "fixtures/raw/neg_own_host_malformed_326.json"
     }
   ],
   "failed_at": "2026-12-09T04:18:28.285Z"

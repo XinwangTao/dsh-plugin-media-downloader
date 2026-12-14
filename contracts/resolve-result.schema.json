@@ -202,6 +202,21 @@
             "not_applicable"
           ]
         },
+        "group": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "资源边界（CONTRACT.md §5.4）。同一 group = 同一份资源的替代档位（互斥选择）；不同 group = 独立资源（图集/多视频，可并列下载）。缺省 0 表示单资源结果，因此单资源 provider 不必写它。判据是语义的（产生处的资源边界 + 可互替性），不是 URL 相似度 —— 实测 URL 反推在抖音上完全失效。"
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "main",
+            "cover"
+          ],
+          "default": "main",
+          "description": "UI 位置（CONTRACT.md §5.4.2）。main = 可选下载档位；cover = 预览位，不列入下载档位。缺省 main。判定只允许用 ext + 与 cover 字段逐字节相同，禁止用 label 文本。封面跟随所属资源的 group，不单独成组（group 与 role 正交）。"
+        },
         "label": {
           "description": "Primary display label, exactly as the site rendered it after entity decoding and whitespace collapsing. Display only.",
           "type": "string",

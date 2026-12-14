@@ -186,6 +186,33 @@ function firstDefined(node, keys) {
   return null;
 }
 
+/**
+ * File extension carried by a media URL's path, or `fallback`.
+ *
+ * Deliberately does NOT guess: a URL with no extension, a query-only tail, or a
+ * nonsense suffix returns the fallback so the caller can decide. The gallery
+ * branch used to hard-code `'jpg'`, which mislabels the `.webp`/`.jpeg` files
+ * Douyin actually serves — and since that branch never ran under test, nothing
+ * noticed. A wrong `ext` is not cosmetic: it becomes the filename, and the magic
+ * check then rejects a perfectly valid image.
+ *
+ * @param {unknown} url
+ * @param {string} fallback
+ * @returns {string}
+ */
+export function extFromUrl(url, fallback) {
+  if (typeof url !== 'string') return fallback;
+  // Path only: a query string may itself contain dots and slashes.
+  const path = url.split(/[?#]/, 1)[0] ?? '';
+  const last = path.slice(path.lastIndexOf('/') + 1);
+  const match = /\.([A-Za-z0-9]{1,5})$/.exec(last);
+  if (!match) return fallback;
+  let ext = (match[1] ?? '').toLowerCase();
+  // jpeg is jpg: one canonical spelling, or the same picture gets two exts.
+  if (ext === 'jpeg') ext = 'jpg';
+  return ext || fallback;
+}
+
 /** Douyin item shape → {title, author, cover, durationS, width, height, videos[], images[]} */
 /**
  * @param {any} routerData
@@ -377,18 +404,29 @@ export async function nativeResolve({ url, platform, timeoutMs = 30000, allowPri
     ttl_s: null,
     is_hd_hint: false,
     label_quality_hint: null,
+    // §5.4: this loop emits the renditions OF ONE subject, so they are mutually
+    // substitutable and share group 0 (the default). Recorded here, where the
+    // relationship is a fact, instead of being inferred from URLs later.
+    _origin: 'rendition',
   }));
   for (const [index, imageUrl] of items.images.entries()) {
+    const sourceUrl = decodeEntities(imageUrl);
     descriptors.push({
-      url: decodeEntities(imageUrl),
-      source_url: decodeEntities(imageUrl),
-      ext: 'jpg',
+      url: sourceUrl,
+      source_url: sourceUrl,
+      // Was hard-coded to 'jpg'. Douyin galleries serve .webp and .jpeg, and the
+      // branch never ran under test, so nothing caught it — a `.webp` asset would
+      // have been written to `….jpg` and then failed magic verification on a
+      // perfectly good file. Read the extension the URL actually carries.
+      ext: extFromUrl(sourceUrl, 'jpg'),
       quality: null,
       quality_source: 'not_applicable',
       label: `${kind} photo #${index + 1}`,
       user_agent: CHROME_UA,
       headers: { Referer: headers.Referer },
       via: 'direct',
+      // §5.4: each gallery element is independent content — its own group.
+      _origin: 'photo',
     });
   }
 

@@ -4,6 +4,59 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] — 2026-12-14
+
+Multi-resource posts: an asset list is now described as *resources* and *slots*,
+so a gallery stops being rendered as "the first image only".
+
+### Added
+
+- **`group` on every asset** (`CONTRACT.md` §5.4.1): same `group` = alternative
+  renditions of one thing, different `group` = independent resources. Assigned
+  where the assets are produced — the provider loop already knows which list an
+  entry came from — and never inferred from URL similarity. Url-based grouping
+  was measured to split a single Douyin post into three, because its three
+  assets share no id (`v5-dy-…zjcdn.com` path hash vs
+  `aweme.snssdk.com?video_id=…` vs `lf9-music-east.douyinstatic.com/…mp3`).
+- **`role` on every asset** (`CONTRACT.md` §5.4.2): `"cover"` marks a thumbnail
+  slot, `"main"` marks content. A cover requires **two** conditions, not one:
+  the asset's source equals the result's `cover` *and* its group contains a
+  non-picture subject. The second condition exists because a pure gallery has no
+  video thumbnail, so its `cover` is simply its first photo — marking that photo
+  a cover removed it from the download list, which is a regression *worse* than
+  the bug ("only the first image downloads") it was meant to fix.
+- **Real gallery corpus**: `fixtures/positive/f_xgallery.real.json` and its
+  replay snapshot, derived from a captured two-photo post, plus
+  `d_gallery.synthetic.json` (four images) and `e_mixed.synthetic.json` (video
+  renditions + cover + three images) for shapes the real capture does not cover.
+- **`probe` tooling is now shippable**: `capture.mjs` (record a live response),
+  `cases.mjs`, `crosscheck.mjs`, `selftest.mjs`, `media.mjs`,
+  `measure-fixtures.mjs` and `lib/input-mutants.mjs`, with `validate.mjs`
+  growing replay-outcome, no-host-boundary, declare-outcome, replay-only-marker
+  and asset-grouping check classes (**327 checks**).
+
+### Fixed
+
+- **A gallery now offers every photo.** The UI previously expressed selection as
+  one label, so a post with N independent resources could only ever download the
+  first. Selection is a set, and every `group` contributes one default pick.
+- **`ext` was hardcoded to `jpg`** for scraped gallery images, which mislabels
+  the `.webp` files Douyin actually serves; it is now derived from the URL with
+  a fallback.
+- **A cover no longer appears as a "rendition".** It was listed next to the real
+  qualities, so a one-video post looked like it had six downloadable things.
+- **P2 error text is preserved**: a stale-326 answer from P1 can no longer erase
+  a real yt-dlp failure on a host P1 does not cover.
+- **`exec` timeout actually kills the child process.** `killQuietly` had zero
+  call sites: the timeout path marked the child dead and left it running.
+
+### Compatibility
+
+`group` and `role` both have defaults (`0` / `"main"`) and are **omitted from
+serialised output when they hold the default**, so every single-resource result
+is byte-identical to 1.0.0. `schema_version` is unchanged; both keys are
+optional in `resolve-result.schema.json`.
+
 ## [1.0.0] — 2026-12-09
 
 First public release: the DSH plugin `media_download` plus the contract layer,
