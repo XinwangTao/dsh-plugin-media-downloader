@@ -4,6 +4,53 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.3] — 2026-12-15
+
+Correction: v1.1.1 and v1.1.2 said the root cause was a disabled client flag.
+Measured against a socket-level server, that was wrong.
+
+### Corrected in CONTRACT §3.3.1
+
+`retryOnConnectionFailure` is named for what it does — it covers a connection that
+dies before it can be used. It does **not** cover the shape this project actually
+hit:
+
+| Situation | Retried by the flag? |
+|---|---|
+| Pooled socket the peer already closed, detected before use | yes |
+| Route / proxy selection failure, transient connect failure | yes |
+| **Request written, peer accepts and never sends a byte** | **no** |
+| **Request written, peer closes before responding** | **no** |
+
+The last two are what the device saw: `elapsed_ms = 30022` with
+`hint = SocketTimeoutException` — a read timeout, not an instant EOF. No client
+flag turns that into a retry.
+
+**So the fix was never the flag.** The resolve path recovered because
+`P1RetryPolicy` issues a second *request*. The download path had no request-level
+retry at all, which is why one post's mp4 finished while its 471 KB mp3 failed: it
+picked the silent connection and never got another chance.
+
+### Added to the contract
+
+Three review checks, all of them paying for the same mistake:
+
+- **Ask every call site whether there is a second call.** "The client retries
+  automatically" is an unverified assumption, not evidence.
+- **Verify by behaviour, not by a flag.** Construct a server that accepts and never
+  answers, then check a second request appears. Asserting `flag == true` cannot
+  detect the regression: forcing the retry count from 2 to 1 here left the
+  flag-only tests green.
+- **Retry the request, not the connection.** A second request always gets a fresh
+  connection; a second connection attempt only happens when the first was judged
+  broken.
+
+Non-retryable failures must be excluded at the request level: a broken redirect
+chain (the next attempt gets the same dead Location) and terminal error codes (the
+link itself is the problem).
+
+Documentation only; no behaviour changes in this package.
+
 ## [1.1.2] — 2026-12-15
 
 Documentation only: the pool-pollution pitfall is not confined to one client.
