@@ -4,6 +4,36 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] — 2026-12-15
+
+Documentation only: the pool-pollution pitfall is not confined to one client.
+
+### Changed
+
+- CONTRACT §3.3.1 now records that the same `retryOnConnectionFailure(false)`
+  defect can exist **independently in every HTTP client**, with the second
+  occurrence measured on device: resolving was fixed while *downloading* stayed
+  broken, because the downloader builds its own client. Symptom, from one douyin
+  post downloading two resources through a shared pool:
+
+  ```
+  mp4  720x1280  2.4 MB  → completed
+  mp3  纯音频     471 KB  → failed: 网络不可达 (timeout)
+  ```
+
+  A 471 KB file timing out is not bandwidth. Both downloads shared one pool: the
+  first took a fresh socket, the second reused one the peer had already closed and
+  waited out the full 30 s read timeout.
+
+### Added
+
+- Four review checks for this class of bug: audit every client instance
+  separately; treat "some succeed, some time out" within one batch as a
+  shared-pool signal rather than a dead network; a small file that times out
+  points at the connection, not the size; and the transport-level retry cannot
+  duplicate bytes into the file being written, so there is no safety argument for
+  leaving it off.
+
 ## [1.1.1] — 2026-12-15
 
 The contract already promised two retries. Neither was implemented, and a
