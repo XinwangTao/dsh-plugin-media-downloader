@@ -245,13 +245,36 @@ async function resolveLive(url, opts) {
       try {
         body = JSON.parse(r.text);
       } catch {
+        body = null;
+      }
+      if (body == null) {
+        // CONTRACT.md §3.2: when the body is unusable, the *transport status* is
+        // what identifies the failure. This used to be a flat
+        // `EXTRACTION_FAILED`, which reported a plain rate limit as an extraction
+        // bug: nginx answers 429 with an HTML page (`<h1>429 Too Many
+        // Requests</h1>`), so the body can never be JSON and a body-shape-first
+        // rule never sees the 429 at all. Measured on tikvideo.app: 2 of 5 back
+        // to back requests come back as that HTML page.
+        const mapped = fromTransport(r.status, 'not_json');
         attempts.push({
           provider: p.id, host: p.host, endpoint: p.endpoint, outcome: 'error',
-          error_code: 'EXTRACTION_FAILED', elapsed_ms: Date.now() - started,
+          error_code: mapped.code, elapsed_ms: Date.now() - started,
           snapshot_ref: null,
-          note: 'response was not JSON (missing X-Requested-With?); body kept in error.details',
+          note: `response was not JSON; classified by HTTP status ${r.status} (${mapped.hint})`,
         });
-        lastError = { code: 'EXTRACTION_FAILED', hint: 'not_json', upstream_msg: r.text.slice(0, 120), details: { body_head: r.text.slice(0, 512) } };
+        lastError = {
+          code: mapped.code,
+          hint: mapped.hint,
+          upstream_msg: r.text.slice(0, 120),
+          details: { body_head: r.text.slice(0, 512), http_status: r.status },
+        };
+        // §3.4: a status that maps to a terminal code is a verdict about the link
+        // (e.g. 403 → PRIVATE). The chain must stop, not keep escalating — the
+        // flat mapping this replaced could never produce a terminal code here.
+        if (TERMINAL_CODES.has(mapped.code)) {
+          stoppedAt = p.id;
+          break;
+        }
         continue;
       }
 

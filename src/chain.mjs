@@ -15,6 +15,10 @@
 // order, the §3.4.1 "wrong site is a skip, not an invalid link" rule and the
 // terminal-error break. This module only adds what happens around it.
 //
+// What happens when *every* provider fails is §3.3's other half: the whole chain
+// is re-run once, after the shared request gap, for the extraction-class codes
+// only (see CHAIN_RETRY_CODES for which, and why the network codes are excluded).
+//
 // Every provider is injected so the ordering can be asserted with zero requests
 // (`deps`), and every attempt — including the ones that never ran — is recorded.
 // An audit trail that lies is worse than no audit trail.
@@ -48,10 +52,81 @@ export { probeAssertFresh };
  * @property {(options: {url: string, replayFile?: string|null}) => Promise<any>} [probe]
  * @property {(options: {url: string}) => Promise<any>} [ytdlp]
  * @property {(options: {url: string, platform: string, timeoutMs?: number}) => Promise<any>} [native]
+ * @property {(ms: number) => Promise<void>} [sleep]  retry backoff; injected so a
+ *   test can assert the requested delay without spending it
  */
 
 /** Platforms the two P1 site APIs actually cover. Everything else is "other". */
 export const P1_PLATFORMS = Object.freeze(['x', 'douyin', 'tiktok']);
+
+/**
+ * CONTRACT §3.3 asks for "back off and retry, **or** move to the next provider".
+ * Only the second half used to be implemented, and for douyin it is a dead end:
+ * the next provider (yt-dlp, then the native page scrape) cannot reach
+ * v.douyin.com from this host at all, so "move on" is a guaranteed second
+ * failure. P1 therefore gets one backed-off retry before the chain gives up.
+ *
+ * 1100 ms is not a new number: it is `MIN_GAP_MS` from the shared HTTP layer
+ * (`tools/probe/lib/http.mjs:17`), i.e. CONTRACT §7's "≤ 1 request/second".
+ * Writing any other value here would put two contradictory numbers in the
+ * contract's territory, and one of them would always be a lie.
+ *
+ * It is load-bearing rather than a duplicate of that throttle: `probe()` spawns a
+ * fresh `node resolve.mjs` process per attempt (probe-bridge.mjs), so the
+ * throttle's module-level `lastRequestAt` starts at 0 every time and cannot see
+ * the previous attempt. Across the retry boundary this explicit delay is the only
+ * thing enforcing the gap.
+ *
+ * RATE_LIMITED gets 3000 ms because the tikvideo gateway's nginx layer answers a
+ * bare 429 and §3.3 asks for a backoff of "≥ 数秒" there — 1.1 s is the spacing of
+ * a well-behaved client, not a cooldown.
+ */
+export const P1_RETRY_BACKOFF_MS = Object.freeze({ NETWORK_UNREACHABLE: 1100, RATE_LIMITED: 3000 });
+
+/**
+ * One retry, i.e. at most two P1 attempts. Unbounded retrying against a site that
+ * is already throttling is how a soft 429 becomes a hard ban.
+ */
+export const P1_MAX_RETRIES = 1;
+
+/**
+ * CONTRACT §3.3, row `EXTRACTION_FAILED`: "换下一个 provider；全链失败则重试一次".
+ * The first half has always been the `for (const stage of order)` loop below; the
+ * second half was never implemented — the matrix promised a retry nobody ran.
+ *
+ * What runs again is the **chain**, not one provider: an extraction failure is a
+ * statement about the shape of what a site answered, so a fresh pass asks every
+ * provider again, in order, and a page that had not settled can still be read.
+ *
+ * The set is deliberately narrower than "every code with `retryable: true`":
+ *
+ *  - `EXTRACTION_FAILED` is the row this behaviour comes from;
+ *  - `URL_EXPIRED` because §3.3 names "重新解析" as its *only* legal action, and a
+ *    fresh pass is exactly that.
+ *
+ * `NETWORK_UNREACHABLE` / `RATE_LIMITED` are excluded on purpose. §3.3.1 already
+ * gives P1 its mandatory backed-off retry for exactly those two; its rule 4 then
+ * says "降级后不再对该 provider 重试", and its rule 1 calls a P2/P3 retry "把必然失败
+ * 乘以 2". A chain-level rerun for them would be a provider's third ask, not a
+ * recovery — so the exclusion is a decision, not an omission.
+ *
+ * @type {ReadonlyArray<ErrorCode>}
+ */
+export const CHAIN_RETRY_CODES = Object.freeze(['EXTRACTION_FAILED', 'URL_EXPIRED']);
+
+/**
+ * One retry of the whole chain, i.e. at most two passes. Never a loop: a chain
+ * that has failed twice has said everything it has to say.
+ */
+export const CHAIN_MAX_RETRIES = 1;
+
+/**
+ * The wait before the second pass. 1100 ms is `MIN_GAP_MS` from the shared HTTP
+ * layer (`tools/probe/lib/http.mjs:17`), i.e. CONTRACT §7's "≤ 1 request/second".
+ * Derived from the existing constant rather than written a second time, so the
+ * plugin cannot grow a third spacing number that would contradict §3.3.1.
+ */
+export const CHAIN_RETRY_BACKOFF_MS = P1_RETRY_BACKOFF_MS.NETWORK_UNREACHABLE;
 
 /**
  * The contract's `platform` enum is x|douyin|tiktok|unknown and stays that way —
@@ -96,6 +171,9 @@ function stripPlaceholders(attempts) {
  * @param {boolean} [options.allowP3]
  * @param {boolean} [options.persistSnapshots]
  * @param {import('./types.mjs').YtDlpOptions} [options.ytdlp]
+ * @param {{NETWORK_UNREACHABLE?: number, RATE_LIMITED?: number}} [options.retryBackoffMs]
+ *   overrides for the P1 retry delays; production passes none and gets
+ *   P1_RETRY_BACKOFF_MS
  * @param {ChainDeps} [options.deps]
  * @returns {Promise<{ok:true, result:ResolveResult} | {ok:false, error:ResolveErrorEnvelope}>}
  */
@@ -109,6 +187,7 @@ export async function resolveChain(options = {}) {
     allowP3 = true,
     persistSnapshots = true,
     ytdlp = {},
+    retryBackoffMs = {},
     deps = {},
   } = options;
   const sourceUrl = url ?? '';
@@ -141,6 +220,11 @@ export async function resolveChain(options = {}) {
   /** @type {NonNullable<ChainDeps['native']>} */
   const runNative = deps.native ?? ((/** @type {{url: string, platform: string, timeoutMs?: number}} */ opts) => nativeResolve(opts));
 
+  /** @type {Record<string, number>} */
+  const backoffMs = { ...P1_RETRY_BACKOFF_MS, ...retryBackoffMs };
+  /** @type {NonNullable<ChainDeps['sleep']>} */
+  const sleep = deps.sleep ?? ((ms) => new Promise((resolve) => { setTimeout(resolve, ms); }));
+
   /** @type {Attempt[]} */
   const attempts = [];
   /** @type {({code: ErrorCode, message: string, hint: string|null, details: any} & {p1_terminal_ignored?: string})|null} */
@@ -149,57 +233,127 @@ export async function resolveChain(options = {}) {
   let p1Code = null;
   /** @type {string[]} */
   const skipReasons = [];
+  /** How many times the chain as a whole has been run (1, or 2 after §3.3's retry). */
+  let chainAttempts = 0;
+  /** `attempts.length` when pass 2 began, i.e. where pass 1 ends. */
+  let pass1Count = 0;
+
+  /**
+   * Rows written during a second pass say so. Without the marker the trail shows
+   * two identical failures and no way to tell "the chain was retried" from "the
+   * provider happened to be asked twice" — §3.3.1 rule 6's point, one level up.
+   *
+   * Pass 1 is returned untouched, so no committed fixture changes shape.
+   *
+   * @param {Attempt} attempt
+   * @returns {Attempt}
+   */
+  const tagPass = (attempt) => {
+    if (chainAttempts <= 1 || attempt.chain_attempt === chainAttempts) return attempt;
+    const prefix = `chain attempt ${chainAttempts}`;
+    const note = attempt.note ? `${prefix} · ${attempt.note}` : prefix;
+    // `note` is capped at 512 by the contract; the marker is a prefix so the cut
+    // always lands on the prose it decorates, never on the marker itself.
+    return { ...attempt, chain_attempt: chainAttempts, note: note.slice(0, 512) };
+  };
 
   /** @param {Attempt} attempt */
   const record = (attempt) => {
-    attempts.push(attempt);
+    attempts.push(tagPass(attempt));
     return attempt;
   };
 
+  /**
+   * A skip reason is a fact about this run, not about how many passes it took:
+   * the second pass must not turn `skip_reasons: ["p2_disabled"]` into a
+   * duplicate that reads like two different reasons.
+   *
+   * @param {string} reason
+   */
+  const noteSkip = (reason) => {
+    if (!skipReasons.includes(reason)) skipReasons.push(reason);
+  };
+
   // ---- P1 ------------------------------------------------------------------
+  // At most two attempts per pass (§3.3 "退避后重试"). `p1Tries` is the number that
+  // really happened **across the whole resolution** — it keeps counting through a
+  // chain-level second pass — and is reported in the failure details, so a retry
+  // stays visible even when the probe died before it could name a provider
+  // (timeout / no JSON), where there is no honest `provider` enum value to put in
+  // an attempt row.
+  let p1Tries = 0;
+
   async function attemptP1() {
-    const p1 = await probe({ url: sourceUrl, ...(replayFile ? { replayFile } : {}) });
-    if (p1.ok) {
-      record({
-        provider: 'shared-probe',
-        host: null,
-        endpoint: null,
-        outcome: 'ok',
-        error_code: null,
-        elapsed_ms: null,
-        snapshot_ref: p1.result?.provider_chain?.[0]?.snapshot_ref ?? null,
-        note: `P1 produced the result (provider ${p1.result?.provider})`,
-      });
-      return { ok: true, result: p1.result };
-    }
+    /** @type {Attempt[]} */
+    const failedRows = [];
+    for (let attemptNo = 0; ; attemptNo += 1) {
+      p1Tries += 1;
+      const p1 = await probe({ url: sourceUrl, ...(replayFile ? { replayFile } : {}) });
+      if (p1.ok) {
+        record({
+          provider: 'shared-probe',
+          host: null,
+          endpoint: null,
+          outcome: 'ok',
+          error_code: null,
+          elapsed_ms: null,
+          snapshot_ref: p1.result?.provider_chain?.[0]?.snapshot_ref ?? null,
+          note:
+            attemptNo === 0
+              ? `P1 produced the result (provider ${p1.result?.provider})`
+              : `P1 produced the result on attempt ${attemptNo + 1}, after a backed-off retry (provider ${p1.result?.provider})`,
+        });
+        // A retry that succeeds must not erase what failed first. On the success
+        // path `provider_chain` is the only audit trail the caller ever receives,
+        // and an audit trail that hides a failed attempt is the one thing worse
+        // than no audit trail (file header). Replay never retries, so this cannot
+        // fire for the offline paths the committed snapshots pin.
+        if (attemptNo > 0 && Array.isArray(p1.result?.provider_chain)) {
+          p1.result.provider_chain = [...failedRows, ...p1.result.provider_chain];
+        }
+        return { ok: true, result: p1.result };
+      }
 
-    let error = p1.error;
-    if (!error) {
-      error = await probeBuildError({
-        sourceUrl: url,
-        code: p1.failure?.code ?? 'EXTRACTION_FAILED',
-        message: p1.failure?.message ?? 'reference resolver produced no artifact',
-        hint: 'probe_no_json',
-        details: { exit_code: p1.exitCode, stderr_tail: p1.stderr?.slice(-400) ?? null },
-        attempts: [],
-      });
-    }
+      let error = p1.error;
+      if (!error) {
+        error = await probeBuildError({
+          sourceUrl: url,
+          code: p1.failure?.code ?? 'EXTRACTION_FAILED',
+          message: p1.failure?.message ?? 'reference resolver produced no artifact',
+          hint: 'probe_no_json',
+          details: { exit_code: p1.exitCode, stderr_tail: p1.stderr?.slice(-400) ?? null, p1_attempt: attemptNo + 1 },
+          attempts: [],
+        });
+      }
 
-    const incoming = stripPlaceholders(error.attempts);
-    for (const attempt of incoming) attempts.push(attempt);
-    // A provider error *is* an ErrorCode by construction; the envelope type
-    // allows null for the success case only.
-    const code = /** @type {ErrorCode} */ (error.error?.code ?? 'EXTRACTION_FAILED');
-    p1Code = code;
-
-    if (TERMINAL_CODES.has(code)) {
-      // §3.4 rule 1: terminal means the link is the problem. Nothing later may
-      // replace it — that is exactly how a sibling site's 326 once ate a 404.
+      const incoming = stripPlaceholders(error.attempts).map(tagPass);
+      // Both attempts land in the trail, in order: the first attempt's
+      // `unreachable`/`rate_limited` row is evidence, not noise to be replaced.
+      for (const attempt of incoming) attempts.push(attempt);
+      for (const attempt of incoming) failedRows.push(attempt);
+      // A provider error *is* an ErrorCode by construction; the envelope type
+      // allows null for the success case only.
+      const code = /** @type {ErrorCode} */ (error.error?.code ?? 'EXTRACTION_FAILED');
+      p1Code = code;
       lastError = { code, message: String(error.error?.message ?? code), hint: error.error?.hint ?? null, details: error.error?.details ?? null };
-      return { ok: false, terminal: true };
+
+      if (TERMINAL_CODES.has(code)) {
+        // §3.4 rule 1: terminal means the link is the problem. Nothing later may
+        // replace it — and nothing may retry it: re-asking cannot change a verdict
+        // about the link itself, it only spends another request.
+        return { ok: false, terminal: true };
+      }
+
+      // §3.3: back off and retry — but only for the two transient codes, and only
+      // once. `replayFile` is excluded because a recording cannot answer
+      // differently on a second read; retrying it would only inflate the trail of
+      // a run whose whole contract is "zero requests".
+      const backoff = backoffMs[code];
+      const mayRetry = backoff != null && attemptNo < P1_MAX_RETRIES && !replayFile;
+      if (!mayRetry) return { ok: false, terminal: false };
+
+      await sleep(backoff);
     }
-    lastError = { code, message: String(error.error?.message ?? code), hint: error.error?.hint ?? null, details: error.error?.details ?? null };
-    return { ok: false, terminal: false };
   }
 
   // ---- P2 ------------------------------------------------------------------
@@ -215,7 +369,7 @@ export async function resolveChain(options = {}) {
         snapshot_ref: null,
         note: 'P2 disabled by configuration; recorded so the gap is explicit',
       });
-      skipReasons.push('p2_disabled');
+      noteSkip('p2_disabled');
       return { ok: false, skipped: true };
     }
 
@@ -240,7 +394,7 @@ export async function resolveChain(options = {}) {
 
     if (p2.status === 'skipped') {
       const reason = p2.reason ?? 'unknown';
-      skipReasons.push(reason === 'not_installed' ? 'p2_unavailable' : `p2_${reason}`);
+      noteSkip(reason === 'not_installed' ? 'p2_unavailable' : `p2_${reason}`);
       record({
         provider: 'yt-dlp',
         host: null,
@@ -333,50 +487,114 @@ export async function resolveChain(options = {}) {
     return await fail({ replayed: true });
   }
 
-  for (const stage of order) {
-    if (stage === 'p1') {
-      // For a non-P1 platform, P1 is a last resort: only worth asking when P2
-      // could not even run. If P2 gave a real answer (even a failure), a site
-      // that does not cover the host can only answer 326 — a skipped outcome
-      // under §3.4.1, so the only thing it adds is a request spent.
-      if (!isP1Platform && !skipReasons.includes('p2_unavailable')) continue;
-      const stepped = await attemptP1();
-      if (stepped.ok) return { ok: true, result: stepped.result };
-      if (stepped.terminal) {
-        // A terminal verdict is adopted only when no earlier provider already
-        // produced one. On the P1-first path there is nothing earlier, so this
-        // branch is the plain §3.4 rule; on the P2-first path it is the guard
-        // that keeps a 326 from erasing, say, a timeout.
-        //
-        // `lastError` is only assigned inside the attempt closures, so control
-        // flow sees the initial `null` here and would narrow this to `never`.
-        // `attemptP1` always sets it before returning `terminal: true`, so the
-        // cast states a fact rather than suppressing one.
-        const pending = /** @type {{code: ErrorCode, hint: string|null, p1_terminal_ignored?: string}} */ (
-          /** @type {unknown} */ (lastError)
-        );
-        if (isP1Platform || pending.code === p1Code) return await fail();
-        pending.p1_terminal_ignored = String(p1Code);
+  /**
+   * One pass over `order`.
+   *
+   * Returns the settled envelope when a stage produced a verdict — success, or a
+   * terminal failure that ends the chain right there — and `null` when every
+   * stage ran out of things to say, which is the only case §3.3's whole-chain
+   * retry may pick up.
+   *
+   * @returns {Promise<{ok: true, result: ResolveResult}|{ok: false, error: ResolveErrorEnvelope}|null>}
+   */
+  async function runChainOnce() {
+    for (const stage of order) {
+      if (stage === 'p1') {
+        // For a non-P1 platform, P1 is a last resort: only worth asking when P2
+        // could not even run. If P2 gave a real answer (even a failure), a site
+        // that does not cover the host can only answer 326 — a skipped outcome
+        // under §3.4.1, so the only thing it adds is a request spent.
+        if (!isP1Platform && !skipReasons.includes('p2_unavailable')) continue;
+        const stepped = await attemptP1();
+        if (stepped.ok) return { ok: true, result: stepped.result };
+        if (stepped.terminal) {
+          // A terminal verdict is adopted only when no earlier provider already
+          // produced one. On the P1-first path there is nothing earlier, so this
+          // branch is the plain §3.4 rule; on the P2-first path it is the guard
+          // that keeps a 326 from erasing, say, a timeout.
+          //
+          // `lastError` is only assigned inside the attempt closures, so control
+          // flow sees the initial `null` here and would narrow this to `never`.
+          // `attemptP1` always sets it before returning `terminal: true`, so the
+          // cast states a fact rather than suppressing one.
+          const pending = /** @type {{code: ErrorCode, hint: string|null, p1_terminal_ignored?: string}} */ (
+            /** @type {unknown} */ (lastError)
+          );
+          if (isP1Platform || pending.code === p1Code) return await fail();
+          pending.p1_terminal_ignored = String(p1Code);
+          continue;
+        }
         continue;
       }
-      continue;
+
+      if (stage === 'p2') {
+        const stepped = await attemptP2();
+        if (stepped.ok) return { ok: true, result: stepped.result };
+        if (stepped.terminal) return await fail();
+        continue;
+      }
+
+      if (stage === 'p3') {
+        const stepped = await attemptP3();
+        if (stepped.ok) return { ok: true, result: stepped.result };
+        if (stepped.terminal) return await fail();
+      }
     }
 
-    if (stage === 'p2') {
-      const stepped = await attemptP2();
-      if (stepped.ok) return { ok: true, result: stepped.result };
-      if (stepped.terminal) return await fail();
-      continue;
-    }
+    return null;
+  }
 
-    if (stage === 'p3') {
-      const stepped = await attemptP3();
-      if (stepped.ok) return { ok: true, result: stepped.result };
-      if (stepped.terminal) return await fail();
+  // ---- §3.3: a failed chain may run once more -------------------------------
+  // The `for (const stage of order)` loop is the matrix's "换下一个 provider"; this
+  // loop is its "全链失败则重试一次". One retry maximum, no recursion: the second
+  // failure is the answer (see CHAIN_MAX_RETRIES / CHAIN_RETRY_CODES for why the
+  // set of codes is narrower than `retryable: true`).
+  for (;;) {
+    chainAttempts += 1;
+    const settled = await runChainOnce();
+    if (settled) {
+      // A retry that succeeds must not erase what failed first: on the success
+      // path `provider_chain` is the only trail the caller ever receives. P2/P3
+      // hand over `attempts` itself (so both passes are already in it); a P1
+      // result carries a snapshot-derived chain and needs the first pass spliced
+      // in front of it.
+      if (settled.ok && chainAttempts > 1 && settled.result.provider_chain !== attempts) {
+        settled.result.provider_chain = [...attempts.slice(0, pass1Count), ...settled.result.provider_chain.map(tagPass)];
+      }
+      return settled;
     }
+    if (!mayRetryChain()) break;
+    pass1Count = attempts.length;
+    await sleep(CHAIN_RETRY_BACKOFF_MS);
   }
 
   return await fail();
+
+  /**
+   * May the exhausted chain run one more pass?
+   *
+   * "Exhausted" is not enough: a chain where every provider merely *declined* has
+   * no failure to retry. That distinction is load-bearing because `fail()` above
+   * synthesises `EXTRACTION_FAILED` for an all-skip chain — `no_provider_available`
+   * when nothing could even run, `no_provider_covered` when every provider refused
+   * the host. Both are retryable codes, but a second pass would reproduce the very
+   * same skip set: zero information for one full round of requests plus 1100 ms.
+   *
+   * @returns {boolean}
+   */
+  function mayRetryChain() {
+    // A recording cannot answer differently on a second read, and replay's whole
+    // contract is "zero requests" (§3.3.1 rule 6 / the offline path above).
+    if (replayFile) return false;
+    if (chainAttempts > CHAIN_MAX_RETRIES) return false;
+    if (!lastError) return false;
+    if (TERMINAL_CODES.has(lastError.code)) return false;
+    if (!CHAIN_RETRY_CODES.includes(lastError.code)) return false;
+    // At least one provider must have *tried and failed*. Skips are not failures:
+    // re-asking a provider that already said "cannot run" or "not my host" is the
+    // same answer for the same cost.
+    return attempts.some((attempt) => attempt.outcome === 'error' || attempt.outcome === 'unreachable');
+  }
 
   /**
    * @param {Record<string, unknown>} [extraDetails]
@@ -412,6 +630,17 @@ export async function resolveChain(options = {}) {
           platform,
           chain_order: order,
           p1_code: p1Code,
+          // How many times P1 was actually asked, across the whole resolution —
+          // so a §3.3.1 backed-off retry and a chain-level second pass both show
+          // up here rather than being averaged away. Kept in `details` rather than
+          // in an attempt row because a probe that never named a provider has no
+          // legal value for the contract's `provider` enum.
+          p1_attempts: p1Tries,
+          // Present only when §3.3's whole-chain retry actually ran, so a
+          // single-pass failure keeps the exact byte shape the committed
+          // snapshots pin. The per-row `chain_attempt` markers say which pass
+          // each attempt belongs to; this says how many passes there were.
+          ...(chainAttempts > 1 ? { chain_attempts: chainAttempts } : {}),
           skip_reasons: skipReasons,
           escalated: attempts.filter((a) => PLACEHOLDER_PROVIDERS.has(a.provider) && a.outcome !== 'skipped').map((a) => a.provider),
           ...(lastError.details ?? {}),

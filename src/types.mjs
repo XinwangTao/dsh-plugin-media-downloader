@@ -90,6 +90,9 @@
  * @property {number|null} elapsed_ms
  * @property {string|null} snapshot_ref
  * @property {string|null} note
+ * @property {number} [chain_attempt] Which pass of the whole chain wrote this
+ *   row (CONTRACT §3.3 "全链失败则重试一次"). Absent means the first pass, so
+ *   every single-pass row keeps its exact previous shape.
  */
 
 /** @typedef {'x'|'douyin'|'tiktok'|'unknown'} Platform */

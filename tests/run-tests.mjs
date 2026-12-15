@@ -16,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { CONTRACTS_DIR, FIXTURES_DIR, WORKSPACE_ROOT, loadProbeLib } from '../src/paths.mjs';
-import { resolveChain } from '../src/chain.mjs';
+import { CHAIN_MAX_RETRIES, CHAIN_RETRY_BACKOFF_MS, CHAIN_RETRY_CODES, P1_MAX_RETRIES, P1_RETRY_BACKOFF_MS, resolveChain } from '../src/chain.mjs';
 import { selectAsset } from '../src/select.mjs';
 import { downloadAsset, serialized } from '../src/download.mjs';
 import { downloadOne } from '../src/api.mjs';
@@ -667,6 +667,7 @@ await test('chain: a YouTube-shaped host reaches yt-dlp first and succeeds witho
 
 await test('chain: yt-dlp missing on a non-P1 host falls back to P1 as a last resort', async () => {
   const calls = [];
+  const sleeps = [];
   const { ok, error } = await resolveChain({
     url: 'https://www.bilibili.example.invalid/video/BV1xx411c7mD',
     deps: {
@@ -678,11 +679,21 @@ await test('chain: yt-dlp missing on a non-P1 host falls back to P1 as a last re
         calls.push('probe');
         return { ok: false, error: { schema_version: 'resolve-error/v1', ok: false, source_url: '', failure_stage: 'resolve', error: { code: 'NETWORK_UNREACHABLE', message: 'nope', retryable: true, hint: null, details: null }, attempts: [], failed_at: new Date().toISOString() } };
       },
+      // §3.3's backed-off retry is real behaviour, so P1 is asked twice here. The
+      // delay is injected because this test is about the ORDER, not the wait.
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
     },
   });
   assert.equal(ok, false);
-  assert.deepEqual(calls, ['ytdlp', 'probe'], 'P1 is the fallback only when yt-dlp could not even run');
+  // P1 is the fallback only when yt-dlp could not even run — that is what this
+  // test pins, and it is unchanged. What changed with the retry: NETWORK_UNREACHABLE
+  // is transient, so P1 is asked once more before the chain gives up.
+  assert.deepEqual(calls, ['ytdlp', 'probe', 'probe'], 'yt-dlp first, then P1 as the last resort, retried once');
+  assert.deepEqual(sleeps, [1100], 'a dropped connection backs off MIN_GAP_MS (1100 ms) before the single retry');
   assert.equal(error.error.code, 'NETWORK_UNREACHABLE');
+  assert.equal(error.error.details.p1_attempts, 2, 'the failure envelope must admit P1 was tried twice');
   const skip = error.attempts.find((a) => a.provider === 'yt-dlp');
   assert.equal(skip.outcome, 'skipped');
   assert.match(skip.note, /not_installed/);
@@ -744,6 +755,590 @@ await test('chain: on a non-P1 host a stale 326 from P1 cannot erase the real yt
   // 326 is the honest answer: no provider claims this link.
   assert.equal(error.error.code, 'INVALID_URL');
   assert.equal(error.error.hint, 'not_a_supported_link');
+});
+
+// ---- §3.3: P1 backs off and retries once ------------------------------------
+//
+// §3.3 has two halves — "back off and retry" and "or move to the next provider" —
+// and only the second was implemented. For douyin that is a dead end: the next
+// provider cannot reach v.douyin.com from this host at all, so "move on" is a
+// second guaranteed failure. These tests pin the missing half, entirely offline:
+// the probe is a stub and the backoff is injected, so the file stays in the
+// seconds range even though the real delays are 1.1 s and 3 s.
+
+const P1_DOUYIN_URL = 'https://v.douyin.com/wbFtQ58c5NI/';
+
+/**
+ * A P1 failure envelope in the shape the shared resolver emits.
+ *
+ * @param {string} code
+ * @param {{attempts?: any[], message?: string, hint?: string|null}} [extra]
+ */
+function p1Failure(code, { attempts = [], message = `upstream said ${code}`, hint = null } = {}) {
+  const terminal = ['INVALID_URL', 'NOT_FOUND', 'PRIVATE'].includes(code);
+  return {
+    ok: false,
+    error: {
+      schema_version: 'resolve-error/v1',
+      ok: false,
+      source_url: '',
+      failure_stage: 'resolve',
+      error: { code, message, retryable: !terminal, hint, details: null },
+      attempts,
+      failed_at: new Date().toISOString(),
+    },
+  };
+}
+
+/**
+ * One provider attempt row, named with a value the contract's `provider` enum
+ * actually allows — a row that cannot validate is not an audit trail.
+ *
+ * @param {string} code
+ */
+function p1AttemptRow(code) {
+  return {
+    provider: 'tikvideo.api/ajaxSearch',
+    host: 'tikvideo.app',
+    endpoint: '/api/ajaxSearch',
+    outcome: code === 'NETWORK_UNREACHABLE' ? 'unreachable' : 'error',
+    error_code: code,
+    elapsed_ms: 7,
+    snapshot_ref: null,
+    note: `measured upstream verdict ${code}`,
+  };
+}
+
+/** The committed douyin result, as a fresh object each test may mutate. */
+function p1DouyinResult() {
+  return JSON.parse(fs.readFileSync(path.join(FIXTURES_DIR, 'positive', 'b_douyin.json'), 'utf8'));
+}
+
+/** A P2/P3 tail that cannot accidentally answer, so a P1 question stays a P1 question. */
+function p1OnlyTail() {
+  return {
+    ytdlp: async () => {
+      throw new Error('P2 must not run: this test is about the P1 step');
+    },
+    native: async () => {
+      throw new Error('P3 must not run: this test is about the P1 step');
+    },
+  };
+}
+
+await test('P1 retry: NETWORK_UNREACHABLE backs off MIN_GAP_MS, retries once, and succeeds', async () => {
+  const sleeps = [];
+  let probes = 0;
+  const { ok, result } = await resolveChain({
+    url: P1_DOUYIN_URL,
+    deps: {
+      probe: async () => {
+        probes += 1;
+        return probes === 1
+          ? p1Failure('NETWORK_UNREACHABLE', { attempts: [p1AttemptRow('NETWORK_UNREACHABLE')] })
+          : { ok: true, result: p1DouyinResult() };
+      },
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      ...p1OnlyTail(),
+    },
+  });
+
+  assert.equal(ok, true, 'the retry must turn a transient failure into a result');
+  assert.equal(probes, 2, 'one retry means exactly two attempts');
+  assert.deepEqual(sleeps, [1100], 'the retry waits MIN_GAP_MS, the shared §7 spacing');
+  assert.equal(result.provider, 'tikvideo.api/ajaxSearch');
+  assert.deepEqual(await schemaErrors('result', result), []);
+  // A retry that succeeds must still show what failed first: provider_chain is the
+  // only trail a successful caller receives.
+  assert.equal(result.provider_chain.length, 2);
+  assert.equal(result.provider_chain[0].outcome, 'unreachable');
+  assert.equal(result.provider_chain[0].error_code, 'NETWORK_UNREACHABLE');
+  assert.equal(result.provider_chain[1].outcome, 'ok');
+  assert.match(result.provider_chain[1].provider, /tikvideo/, 'the successful attempt keeps its real provider name');
+});
+
+await test('P1 retry: the retry is capped at one — a third attempt is never sent', async () => {
+  const sleeps = [];
+  let probes = 0;
+  const { ok, error } = await resolveChain({
+    url: P1_DOUYIN_URL,
+    deps: {
+      probe: async () => {
+        probes += 1;
+        return p1Failure('NETWORK_UNREACHABLE', { attempts: [p1AttemptRow('NETWORK_UNREACHABLE')] });
+      },
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      ytdlp: async () => ({ status: 'skipped', reason: 'not_installed', code: null, hint: 'ytdlp_not_installed', message: 'no interpreter' }),
+      native: async () => ({ ok: false, code: 'NETWORK_UNREACHABLE', message: 'cannot reach v.douyin.com', hint: 'ENOTFOUND', details: null }),
+    },
+  });
+
+  assert.equal(ok, false);
+  assert.equal(probes, 2, 'P1 must be asked exactly twice: one retry, never a loop');
+  assert.deepEqual(sleeps, [1100], 'and exactly one backoff was spent');
+  assert.equal(error.error.code, 'NETWORK_UNREACHABLE');
+  assert.equal(error.error.retryable, true);
+  assert.equal(error.error.details.p1_attempts, 2, 'the envelope must admit the retry happened');
+  // Both attempts survive in the trail; the first one is evidence, not noise.
+  const p1Rows = error.attempts.filter((attempt) => attempt.provider === 'tikvideo.api/ajaxSearch');
+  assert.equal(p1Rows.length, 2);
+  assert.deepEqual(await schemaErrors('error', error), []);
+});
+
+await test('P1 retry: RATE_LIMITED waits the contract\'s "several seconds", and only transient codes retry', async () => {
+  const sleeps = [];
+  let probes = 0;
+  const { ok, error } = await resolveChain({
+    url: P1_DOUYIN_URL,
+    deps: {
+      probe: async () => {
+        probes += 1;
+        // First: the measured nginx 429. Second: a shape the contract calls
+        // retryable (EXTRACTION_FAILED) but this rule deliberately does NOT retry.
+        return probes === 1
+          ? p1Failure('RATE_LIMITED', { attempts: [p1AttemptRow('RATE_LIMITED')], message: '429 Too Many Requests', hint: 'http_429' })
+          : p1Failure('EXTRACTION_FAILED', { attempts: [p1AttemptRow('EXTRACTION_FAILED')] });
+      },
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      ytdlp: async () => ({ status: 'skipped', reason: 'not_installed', code: null, hint: 'ytdlp_not_installed', message: 'no interpreter' }),
+      native: async () => ({ ok: false, code: 'NETWORK_UNREACHABLE', message: 'cannot reach v.douyin.com', hint: 'ENOTFOUND', details: null }),
+    },
+  });
+
+  assert.equal(ok, false);
+  assert.equal(probes, 2, 'a 429 is transient: it is retried — but EXTRACTION_FAILED is not, so no third attempt');
+  assert.deepEqual(sleeps, [3000], '§3.3 asks for a backoff of several seconds on a throttle');
+  assert.ok(sleeps[0] >= 3000, 'the wait must actually satisfy "≥ 数秒"');
+  assert.ok(sleeps[0] > P1_RETRY_BACKOFF_MS.NETWORK_UNREACHABLE, 'a cooldown is longer than ordinary request spacing');
+  assert.equal(error.error.details.p1_code, 'EXTRACTION_FAILED', 'the last P1 verdict is the one reported');
+});
+
+await test('P1 retry: terminal codes are never retried (INVALID_URL / NOT_FOUND / PRIVATE)', async () => {
+  // §3.4 rule 1: a terminal code is a verdict about the LINK. Re-asking cannot
+  // change it — a retry would spend a request and then report the same thing.
+  for (const code of ['INVALID_URL', 'NOT_FOUND', 'PRIVATE']) {
+    const sleeps = [];
+    let probes = 0;
+    const { ok, error } = await resolveChain({
+      url: P1_DOUYIN_URL,
+      deps: {
+        probe: async () => {
+          probes += 1;
+          return p1Failure(code, { attempts: [p1AttemptRow(code)] });
+        },
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+        ...p1OnlyTail(),
+      },
+    });
+    assert.equal(ok, false, `${code}: must stay a failure`);
+    assert.equal(probes, 1, `${code} is terminal: P1 must be asked exactly once`);
+    assert.deepEqual(sleeps, [], `${code}: no backoff may be spent`);
+    assert.equal(error.error.code, code, `${code} must be the reported verdict`);
+    assert.equal(error.error.retryable, false, `${code} must stay non-retryable`);
+    assert.equal(error.error.details.p1_attempts, 1);
+  }
+});
+
+await test('P1 retry: both attempts stay in the audit trail, in order', async () => {
+  // The failure mode this guards: a retry that overwrites the first row, leaving a
+  // trail that claims a single attempt. The evidence of the retry would be gone.
+  let probes = 0;
+  const { ok, error } = await resolveChain({
+    url: P1_DOUYIN_URL,
+    deps: {
+      probe: async () => {
+        probes += 1;
+        const code = probes === 1 ? 'NETWORK_UNREACHABLE' : 'RATE_LIMITED';
+        return p1Failure(code, { attempts: [p1AttemptRow(code)] });
+      },
+      sleep: async () => {},
+      ytdlp: async () => ({ status: 'skipped', reason: 'not_installed', code: null, hint: 'ytdlp_not_installed', message: 'no interpreter' }),
+      native: async () => ({ ok: false, code: 'NETWORK_UNREACHABLE', message: 'cannot reach v.douyin.com', hint: 'ENOTFOUND', details: null }),
+    },
+  });
+
+  assert.equal(ok, false);
+  const p1Rows = error.attempts.filter((attempt) => attempt.provider === 'tikvideo.api/ajaxSearch');
+  assert.equal(p1Rows.length, 2, 'both attempts must be present');
+  assert.deepEqual(p1Rows.map((row) => row.error_code), ['NETWORK_UNREACHABLE', 'RATE_LIMITED'], 'in the order they happened');
+  assert.deepEqual(p1Rows.map((row) => row.outcome), ['unreachable', 'error']);
+  assert.equal(error.error.details.p1_attempts, 2);
+  assert.deepEqual(await schemaErrors('error', error), []);
+});
+
+await test('P1 retry: the 1100 ms backoff is the shared MIN_GAP_MS, not a second number', async () => {
+  // The Lead's correction: CONTRACT §7 says "≤ 1 request/second", and the shared
+  // HTTP layer already encodes that as MIN_GAP_MS. If this assertion ever fails,
+  // the plugin has grown a second, contradictory spacing constant — which is how
+  // two sources of truth start disagreeing.
+  const { MIN_GAP_MS } = await loadProbeLib('lib/http.mjs');
+  assert.equal(MIN_GAP_MS, 1100, 'the shared layer is the source of this number');
+  assert.equal(P1_RETRY_BACKOFF_MS.NETWORK_UNREACHABLE, MIN_GAP_MS, 'a dropped connection waits exactly the shared gap');
+  assert.ok(P1_RETRY_BACKOFF_MS.RATE_LIMITED >= 3000, 'a 429 waits the contract\'s "several seconds"');
+  assert.equal(P1_MAX_RETRIES, 1, 'parity: exactly one retry, i.e. two attempts');
+});
+
+await test('P1 retry: offline replay never retries — a recording cannot answer differently', async () => {
+  // Replay is a recording. Re-reading it produces the same verdict by construction,
+  // so a retry could only inflate the trail of a run whose contract is "zero
+  // requests". This pins the deliberate exclusion.
+  const { ok, error } = await resolveChain({
+    url: 'https://x.com/0xKapri/status/2128999229636891005',
+    replayFile: 'fixtures/raw/neg_unreachable_bogus_tld.json',
+  });
+  assert.equal(ok, false);
+  assert.equal(error.error.code, 'NETWORK_UNREACHABLE');
+  assert.equal(error.error.details.p1_attempts, 1, 'a replay must not be retried');
+});
+
+await test('P1 retry: retryBackoffMs overrides the delay without disabling the retry', async () => {
+  const sleeps = [];
+  let probes = 0;
+  const { ok } = await resolveChain({
+    url: P1_DOUYIN_URL,
+    retryBackoffMs: { NETWORK_UNREACHABLE: 5 },
+    deps: {
+      probe: async () => {
+        probes += 1;
+        return probes === 1 ? p1Failure('NETWORK_UNREACHABLE', { attempts: [p1AttemptRow('NETWORK_UNREACHABLE')] }) : { ok: true, result: p1DouyinResult() };
+      },
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      ...p1OnlyTail(),
+    },
+  });
+  assert.equal(ok, true);
+  assert.equal(probes, 2);
+  assert.deepEqual(sleeps, [5], 'the override is honoured, so a test need never spend 1.1 s');
+});
+
+// ---- §3.3: a failed chain runs once more ------------------------------------
+//
+// The matrix's `EXTRACTION_FAILED` row has two halves: "换下一个 provider" (the
+// loop) and "全链失败则重试一次" (this). Only the first existed, and the 327-item
+// structural validator cannot see the difference — it checks the documents, not
+// whether a promised retry ever happened. These tests are that check.
+//
+// All four providers are stubs, so nothing here touches the network and the
+// backoff is asserted (not spent).
+
+await test('chain retry: a whole-chain EXTRACTION_FAILED runs the chain again and can still succeed', async () => {
+  const calls = { probe: 0, ytdlp: 0, native: 0 };
+  const sleeps = [];
+  const { ok, result } = await resolveChain({
+    url: P1_DOUYIN_URL,
+    deps: {
+      probe: async () => {
+        calls.probe += 1;
+        return p1Failure('EXTRACTION_FAILED', { attempts: [p1AttemptRow('EXTRACTION_FAILED')] });
+      },
+      ytdlp: async () => {
+        calls.ytdlp += 1;
+        return { status: 'error', code: 'EXTRACTION_FAILED', hint: 'anchor_missing', message: 'no anchors in the page' };
+      },
+      native: async () => {
+        calls.native += 1;
+        // The page had not hydrated on the first pass. That is precisely the case
+        // a second pass can win, which is why §3.3 promises the retry at all.
+        return calls.native === 1
+          ? { ok: false, code: 'EXTRACTION_FAILED', message: 'page not hydrated', hint: null, details: null }
+          : { ok: true, result: p1DouyinResult() };
+      },
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    },
+  });
+
+  assert.equal(ok, true, 'the second pass must be allowed to turn the failure into a result');
+  assert.deepEqual(calls, { probe: 2, ytdlp: 2, native: 2 }, 'the whole chain runs twice, in order');
+  assert.deepEqual(sleeps, [CHAIN_RETRY_BACKOFF_MS], 'exactly one backoff, before the single retry');
+  assert.deepEqual(await schemaErrors('result', result), []);
+  // The success path returns `provider_chain`, so both passes must be in it.
+  assert.equal(result.provider_chain.length, 6, 'three attempts per pass, both passes kept');
+  assert.deepEqual(result.provider_chain.map((row) => row.chain_attempt ?? 1), [1, 1, 1, 2, 2, 2]);
+  assert.equal(result.provider_chain[0].error_code, 'EXTRACTION_FAILED', 'the first pass is evidence, not noise');
+  assert.equal(result.provider_chain.at(-1).outcome, 'ok');
+});
+
+await test('chain retry: an always-failing chain retries exactly once — two passes, never three', async () => {
+  const seen = { probe: 0, ytdlp: 0, native: 0 };
+  const sleeps = [];
+  const { ok, error } = await resolveChain({
+    url: P1_DOUYIN_URL,
+    deps: {
+      probe: async () => {
+        seen.probe += 1;
+        return p1Failure('EXTRACTION_FAILED', { attempts: [p1AttemptRow('EXTRACTION_FAILED')] });
+      },
+      ytdlp: async () => {
+        seen.ytdlp += 1;
+        return { status: 'error', code: 'EXTRACTION_FAILED', hint: 'no_media', message: 'no media' };
+      },
+      native: async () => {
+        seen.native += 1;
+        return { ok: false, code: 'EXTRACTION_FAILED', message: 'nothing found', hint: null, details: null };
+      },
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    },
+  });
+
+  assert.equal(ok, false);
+  assert.deepEqual(seen, { probe: 2, ytdlp: 2, native: 2 }, 'each provider is asked twice — not three times');
+  assert.deepEqual(sleeps, [1100], 'one retry spends exactly one backoff');
+  assert.ok(sleeps[0] >= 1100, '"全链失败则重试一次" must wait the §7 request gap, not a smaller number');
+  assert.equal(error.error.code, 'EXTRACTION_FAILED');
+  assert.equal(error.error.details.chain_attempts, 2, 'the envelope must admit the whole chain ran twice');
+  const p1Rows = error.attempts.filter((attempt) => attempt.provider === 'tikvideo.api/ajaxSearch');
+  assert.equal(p1Rows.length, 2, 'both passes stay in attempts[]');
+  assert.deepEqual(p1Rows.map((row) => row.chain_attempt ?? 1), [1, 2]);
+  assert.deepEqual(await schemaErrors('error', error), []);
+});
+
+await test('chain retry: terminal codes never re-run the chain (INVALID_URL / NOT_FOUND / PRIVATE)', async () => {
+  // §3.4 rule 1: these say the LINK is the problem. A second pass cannot change
+  // that verdict — it can only spend another request to hear the same thing.
+  for (const code of ['INVALID_URL', 'NOT_FOUND', 'PRIVATE']) {
+    let probes = 0;
+    const sleeps = [];
+    const { ok, error } = await resolveChain({
+      url: P1_DOUYIN_URL,
+      deps: {
+        probe: async () => {
+          probes += 1;
+          return p1Failure(code, { attempts: [p1AttemptRow(code)] });
+        },
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+        ...p1OnlyTail(),
+      },
+    });
+    assert.equal(ok, false, `${code}: must stay a failure`);
+    assert.equal(probes, 1, `${code} is terminal: the chain must not run again`);
+    assert.deepEqual(sleeps, [], `${code}: no chain backoff may be spent`);
+    assert.equal(error.error.details.chain_attempts, undefined, `${code}: a retry that did not happen must leave no marker`);
+    assert.equal(error.error.code, code, `${code} must stay the reported verdict`);
+  }
+});
+
+await test('chain retry: offline replay never re-runs the chain, even for a retryable code', async () => {
+  // `neg_invalid_xdown.json` replays as EXTRACTION_FAILED — a code that WOULD
+  // re-run a live chain. A recording cannot answer differently on a second read,
+  // and replay's whole contract is "zero requests", so it is excluded outright.
+  const sleeps = [];
+  const { ok, error } = await resolveChain({
+    url: 'this is not a url',
+    replayFile: 'fixtures/raw/neg_invalid_xdown.json',
+    deps: {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    },
+  });
+  assert.equal(ok, false);
+  assert.equal(error.error.code, 'EXTRACTION_FAILED');
+  assert.equal(error.error.details.p1_attempts, 1, 'a replay is read once — the counter is the chain’s own');
+  assert.equal(error.error.details.chain_attempts, undefined, 'a replay must not be retried');
+  assert.deepEqual(sleeps, []);
+  assert.match(error.attempts.at(-1).note, /offline replay/);
+});
+
+await test('chain retry: an all-skip chain is never retried — even when fail() synthesises a retryable code', async () => {
+  // The subtle hole: `fail()` synthesises `EXTRACTION_FAILED` for a chain made only
+  // of skips. That is a retryable code, so "retry when the final code is not
+  // terminal" would re-run the chain — and get the identical skip set back. The
+  // judge is therefore `attempts`: at least one row must have really tried and
+  // failed (`error` / `unreachable`).
+  const skipRow = {
+    provider: 'xdown.api/ajaxSearch',
+    host: 'xdown.app',
+    endpoint: '/api/ajaxSearch',
+    outcome: 'skipped',
+    error_code: null,
+    elapsed_ms: 3,
+    snapshot_ref: null,
+    note: 'does not cover platform "douyin" (answered 326)',
+  };
+  const skipEnvelope = {
+    ok: false,
+    error: {
+      schema_version: 'resolve-error/v1',
+      ok: false,
+      source_url: 'u',
+      failure_stage: 'resolve',
+      error: { code: 'EXTRACTION_FAILED', message: 'does not cover this platform', retryable: true, hint: null, details: null },
+      attempts: [skipRow],
+      failed_at: new Date().toISOString(),
+    },
+  };
+
+  // (1) The Lead-flagged shape: P2 disabled, P1 answers 326 (a skip per §3.4.1),
+  // P3 disabled. Every row is `skipped`, yet the final code is retryable.
+  {
+    let probes = 0;
+    const sleeps = [];
+    const { ok, error } = await resolveChain({
+      url: P1_DOUYIN_URL,
+      allowP2: false,
+      allowP3: false,
+      deps: {
+        probe: async () => {
+          probes += 1;
+          return skipEnvelope;
+        },
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      },
+    });
+    assert.equal(ok, false);
+    assert.equal(error.error.code, 'EXTRACTION_FAILED');
+    assert.equal(probes, 1, 'probe was asked once: an all-skip chain has nothing to retry');
+    assert.deepEqual(sleeps, [], 'no 1100 ms may be spent on an identical skip set');
+    assert.equal(error.error.details.chain_attempts, undefined, 'no retry happened, so no retry marker');
+    assert.ok(error.error.details.skip_reasons.includes('p2_disabled'));
+    assert.deepEqual(await schemaErrors('error', error), []);
+  }
+
+  // (2) `no_provider_available`: nothing could even be tried (P1 not consulted for
+  // a non-covered host when P2 is merely disabled, not missing), so `lastError`
+  // stays null and fail() invents the code. Same requirement: no second pass.
+  {
+    let probes = 0;
+    const sleeps = [];
+    const { ok, error } = await resolveChain({
+      url: 'https://www.youtube.com/shorts/abcdef',
+      allowP2: false,
+      allowP3: false,
+      deps: {
+        probe: async () => {
+          probes += 1;
+          throw new Error('P1 must not be asked: P2 is disabled, not missing');
+        },
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      },
+    });
+    assert.equal(ok, false);
+    assert.equal(error.error.code, 'EXTRACTION_FAILED');
+    assert.equal(error.error.hint, 'no_provider_available');
+    assert.equal(probes, 0, 'the chain was retried even though no provider was ever tried');
+    assert.deepEqual(sleeps, []);
+    assert.equal(error.error.details.chain_attempts, undefined);
+    assert.deepEqual(await schemaErrors('error', error), []);
+  }
+
+  // (3) The same rule when P2 exists-but-cannot-run and P1 is consulted: the 326
+  // is still a skip, so the chain is still not re-run.
+  {
+    let probes = 0;
+    const sleeps = [];
+    const { ok, error } = await resolveChain({
+      url: 'https://www.youtube.com/shorts/abcdef',
+      deps: {
+        probe: async () => {
+          probes += 1;
+          return skipEnvelope;
+        },
+        ytdlp: async () => ({ status: 'skipped', reason: 'not_installed', code: null, hint: 'ytdlp_not_installed', message: 'no interpreter' }),
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      },
+    });
+    assert.equal(ok, false);
+    assert.equal(error.error.code, 'EXTRACTION_FAILED');
+    assert.equal(probes, 1, 'skips are not failures: the chain must not be re-run');
+    assert.deepEqual(sleeps, []);
+    assert.equal(error.error.details.chain_attempts, undefined);
+  }
+});
+
+await test('chain retry: NETWORK_UNREACHABLE is not re-run as a chain (§3.3.1 already spent the retry)', async () => {
+  // A pinned decision, not an oversight. §3.3.1 rule 4 says "降级后不再对该 provider
+  // 重试" and rule 1 calls retrying P2/P3 "把必然失败乘以 2". Re-running the chain
+  // for a transient network code would be that provider's third ask. This test
+  // exists so a later "why doesn't this retry?" has a checkable answer.
+  let probes = 0;
+  let ytdlpCalls = 0;
+  const sleeps = [];
+  const { ok, error } = await resolveChain({
+    url: P1_DOUYIN_URL,
+    deps: {
+      probe: async () => {
+        probes += 1;
+        return p1Failure('NETWORK_UNREACHABLE', { attempts: [p1AttemptRow('NETWORK_UNREACHABLE')] });
+      },
+      ytdlp: async () => {
+        ytdlpCalls += 1;
+        return { status: 'error', code: 'NETWORK_UNREACHABLE', hint: 'ENOTFOUND', message: 'unreachable' };
+      },
+      native: async () => ({ ok: false, code: 'NETWORK_UNREACHABLE', message: 'unreachable', hint: 'ENOTFOUND', details: null }),
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    },
+  });
+  assert.equal(ok, false);
+  assert.equal(probes, 2, 'P1 spends its own §3.3.1 retry');
+  assert.equal(ytdlpCalls, 1, 'but the chain is not re-run: P2 twice for a known-unreachable path is pure waste');
+  assert.deepEqual(sleeps, [1100], 'exactly the P1 backoff — no second, chain-level wait on top');
+  assert.equal(error.error.details.chain_attempts, undefined);
+  assert.ok(CHAIN_RETRY_CODES.includes('EXTRACTION_FAILED') && !CHAIN_RETRY_CODES.includes('NETWORK_UNREACHABLE'));
+});
+
+await test('chain retry: URL_EXPIRED re-resolves once — "重新解析" is its only legal action', async () => {
+  // §3.3: URL_EXPIRED is retryable, but "禁止重试死 URL". A fresh pass is the
+  // re-resolve the table asks for, so it is the second code that may re-run the
+  // chain — and the only one where doing so is the *prescribed* action.
+  const sleeps = [];
+  let probes = 0;
+  const { ok, result } = await resolveChain({
+    url: P1_DOUYIN_URL,
+    deps: {
+      probe: async () => {
+        probes += 1;
+        return probes === 1
+          ? p1Failure('URL_EXPIRED', { attempts: [p1AttemptRow('URL_EXPIRED')], message: 'signed URL expired', hint: 'dead_signed_url' })
+          : { ok: true, result: p1DouyinResult() };
+      },
+      ytdlp: async () => ({ status: 'error', code: 'URL_EXPIRED', hint: 'dead_signed_url', message: 'expired' }),
+      native: async () => ({ ok: false, code: 'URL_EXPIRED', message: 'expired', hint: 'dead_signed_url', details: null }),
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    },
+  });
+
+  assert.equal(ok, true, 'a fresh pass may mint a fresh signed URL');
+  assert.deepEqual(sleeps, [1100]);
+  assert.deepEqual(await schemaErrors('result', result), []);
+  assert.equal(result.provider_chain.length, 4, 'three failed rows from pass 1, one success from pass 2');
+  assert.deepEqual(result.provider_chain.map((row) => row.chain_attempt ?? 1), [1, 1, 1, 2]);
+  assert.equal(result.provider_chain[0].error_code, 'URL_EXPIRED');
+  assert.equal(result.provider_chain.at(-1).outcome, 'ok');
+});
+
+await test('chain retry: the backoff is the shared 1100 ms MIN_GAP_MS, and the cap is one', async () => {
+  const { MIN_GAP_MS } = await loadProbeLib('lib/http.mjs');
+  assert.equal(MIN_GAP_MS, 1100, 'the shared layer is the source of this number');
+  assert.equal(CHAIN_RETRY_BACKOFF_MS, MIN_GAP_MS, 'the chain must not grow a third spacing number');
+  assert.equal(CHAIN_RETRY_BACKOFF_MS, P1_RETRY_BACKOFF_MS.NETWORK_UNREACHABLE, 'and it must agree with §3.3.1');
+  assert.equal(CHAIN_MAX_RETRIES, 1, 'parity: exactly one retry, i.e. two passes');
+  assert.deepEqual([...CHAIN_RETRY_CODES], ['EXTRACTION_FAILED', 'URL_EXPIRED']);
 });
 
 await test('P2 argv: json probe carries no format/merge flags and no ffmpeg requirement', async () => {

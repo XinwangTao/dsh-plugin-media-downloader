@@ -4,6 +4,44 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] — 2026-12-15
+
+The contract already promised two retries. Neither was implemented, and a
+rate-limited response was being reported as a bug in extraction. A douyin link
+that failed with "network unreachable" was the visible symptom.
+
+### Fixed
+
+- **`HTTP 429` is `RATE_LIMITED` again** (CONTRACT §3.2). A non-JSON body was
+  classified before the transport status was consulted, so it became a flat
+  `EXTRACTION_FAILED`. That is precisely the shape a rate limit arrives in —
+  nginx answers with an HTML page (`<h1>429 Too Many Requests</h1>`) — measured
+  at 2 of 5 back-to-back requests to `tikvideo.app`. The status is now
+  authoritative when the body is unusable, which also restores the terminal
+  mappings the flat code could never produce (403 → `PRIVATE`, 404 → `NOT_FOUND`).
+- **P1 retries `NETWORK_UNREACHABLE` / `RATE_LIMITED` once before escalating**
+  (CONTRACT §3.3.1). The matrix said "back off and retry, **or** move to the next
+  provider"; only the second half existed. On the douyin chain the next provider
+  is yt-dlp or the native scraper, both of which fail on these networks, so
+  escalating alone was not a remedy at all.
+- **A failed chain is swept once more** (CONTRACT §3.3.2). The matrix's
+  "全链失败则重试一次" had the same fate: written down, never implemented.
+  Scoped to the two codes the matrix actually promises (`EXTRACTION_FAILED`,
+  `URL_EXPIRED`) and to chains where a provider really tried — a chain that only
+  produced skips would reproduce the same skips for the same cost.
+
+### Notes
+
+- Backoff is `MIN_GAP_MS` (1100 ms), not a new number: §7 already forbids two
+  requests closer together, so a smaller value would contradict the rate limit
+  while measuring the same thing. `RATE_LIMITED` waits 3000 ms.
+- The per-attempt retry must be *explicit* on the Node side: `probe()` spawns a
+  fresh interpreter per attempt, so the module-level throttle in
+  `tools/probe/lib/http.mjs` cannot see the previous attempt and resets to zero.
+- Retries are auditable: every attempt stays in `attempts[]`, with
+  `details.chain_attempts` and a `chain attempt 2` note prefix when a second
+  sweep ran. A run that never retried is byte-identical to before.
+
 ## [1.1.0] — 2026-12-14
 
 Multi-resource posts: an asset list is now described as *resources* and *slots*,
